@@ -20,6 +20,31 @@ the preview. Keep tokens private. Evaluation endpoints and credentials are
 enabled only by the local command above; they are disabled in the default
 configuration.
 
+When evaluation is enabled, session creation is provisionally limited to 60
+requests per minute per visitor IP and Cloudflare location. Cloudflare's limit
+is approximate, and visitors sharing an IP share the allowance. Requests without
+an IP share a fallback allowance. Throttled requests receive HTTP 429; a rate
+limiter failure returns HTTP 503 rather than creating a session. This does not
+protect against distributed abuse or bound other board operations. Keep
+evaluation disabled on public deployments until further safeguards and the
+deployment itself have been verified.
+
+Object create and update request bodies are limited to 256 KiB of UTF-8 data.
+Larger requests receive HTTP 413. The preview keeps oversized new text in the
+input, and size-rejected pending changes remain on the device while later
+independent changes can sync. A rejected pending change is retried when the
+board is reopened; there is not yet a UI to edit or remove that pending change.
+
+The encoded Yjs board state is limited to 7 MiB, including retained CRDT
+metadata and tombstones. An edit or restore that would exceed this limit
+receives HTTP 507 and is not applied. The preview keeps rejected changes on
+the device, allows other changes to sync, and retries them when the board is
+reopened. Named versions are stored separately; each board may save up to 10.
+When the limit is reached, new saves receive HTTP 507 until a version is
+deleted. Existing versions are never automatically deleted, including boards
+that already have more than 10. This does not bound the number of boards,
+restore records, or total account storage.
+
 Run `npm run typecheck`, `npm test`, and `npm run test:e2e` to check the code.
 The browser tests use the locally installed Chrome.
 
@@ -47,10 +72,18 @@ on the device for the same board and identity; closing a board is not sign-out.
 Each accepted edit is persisted before broadcasting. The board recovers from a
 Yjs snapshot and subsequent updates, atomically compacting every 100 edits.
 Named versions are retained separately until explicitly deleted; restores are
-shared edits with an audit record. Resource limits, deployment, and the
-2,000-object performance target have not yet been implemented or verified.
+shared edits with an audit record. Broader board and version resource limits,
+the evaluator-enabled deployment, and the 2,000-object performance target
+have not yet been implemented or verified.
 
-One exploratory local run of the earlier snapshot-per-edit implementation created
-2,000 stickies in about 123 seconds with ten concurrent API requests, then
-opened and rendered their list in Chrome in about 1.98 seconds. This single local
-result is not a deployed performance test or a benchmark of the current code.
+An exploratory local run after adding the state limit created 2,000 stickies
+in 104.49 seconds with ten concurrent API clients. Chrome navigation, test
+login, list population and canvas presence took 6.35 seconds. An earlier run,
+before the request and state limits, measured 90.30 and 1.78 seconds
+respectively. These single runs are not a controlled comparison, did not
+measure complete canvas rendering or panning, and are not deployed
+performance tests. The under-two-second target is not verified.
+In a separate local Node-only Yjs simulation of 2,000 edits, encoding the full
+state on every edit took 46.42-46.50 seconds versus 37.22-37.53 seconds
+without that check. This excludes storage and network costs and does not
+establish Cloudflare CPU usage.

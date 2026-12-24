@@ -1,10 +1,14 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
-import { isObjectInput, readObjects, type BoardObject, type ObjectInput } from '../shared/board';
+import {
+  isObjectInput, maxNamedVersions, maxObjectRequestBytes, readObjects, versionLimitError,
+  type BoardObject, type ObjectInput,
+} from '../shared/board';
 
 type Env = {
   BOARDS: DurableObjectNamespace<Board>;
   EVAL_ENABLED: string;
+  EVAL_SESSION_RATE_LIMITER: RateLimit;
 };
 
 type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
@@ -14,6 +18,7 @@ type Version = { id: string; name: string; created_at: number; state: Uint8Array
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
 
 const updatesPerSnapshot = 100;
+const maxBoardStateBytes = 7 * 1024 * 1024;
 const updateKey = (index: number) => `update:${index.toString().padStart(3, '0')}`;
 
 function boardId(namespace: DurableObjectNamespace<Board>, value: string): DurableObjectId | null {
@@ -40,6 +45,25 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   const text = new Y.Text();
   object.set('text', text);
   text.insert(0, input.text);
+}
+
+async function readObjectRequest(request: Request): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
+  if (!request.body) return { tooLarge: false, value: await request.json() };
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let length = 0;
+  let text = '';
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    length += chunk.value.byteLength;
+    if (length > maxObjectRequestBytes) {
+      void reader.cancel().catch((error) => console.error('Unable to cancel oversized object request', error));
+      return { tooLarge: true };
+    }
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  return { tooLarge: false, value: JSON.parse(text + decoder.decode()) };
 }
 
 export class Board extends DurableObject<Env> {
@@ -110,11 +134,10 @@ export class Board extends DurableObject<Env> {
     }
     if (url.pathname === '/versions' && request.method === 'GET') {
       return this.serialize(async () => {
-        const versions = await this.listRecords<Version>('version:');
+        const versions = await this.listVersions();
         const restores = await this.listRecords<Restore>('restore:');
         return Response.json({
-          versions: versions.map(({ id, name, created_at }) => ({ id, name, created_at }))
-            .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id)),
+          versions: versions.sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id)),
           restores: restores.sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id)),
         });
       });
@@ -144,6 +167,9 @@ export class Board extends DurableObject<Env> {
       }
       const name = value.name.trim();
       return this.serialize(async () => {
+        if ((await this.listVersions(maxNamedVersions)).length >= maxNamedVersions) {
+          return new Response(versionLimitError, { status: 507 });
+        }
         const id = crypto.randomUUID();
         const version: Version = { id, name, created_at: Date.now(), state: Y.encodeStateAsUpdate(this.doc) };
         await this.ctx.storage.put(`version:${id}`, version);
@@ -170,7 +196,9 @@ export class Board extends DurableObject<Env> {
 
     let input: unknown;
     try {
-      input = await request.json();
+      const body = await readObjectRequest(request);
+      if (body.tooLarge) return new Response('Object request exceeds 256 KiB', { status: 413 });
+      input = body.value;
     } catch (error) {
       if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
       throw error;
@@ -194,6 +222,22 @@ export class Board extends DurableObject<Env> {
       if (batch.size < 1000) return result;
       startAfter = Array.from(batch.keys()).at(-1);
     }
+  }
+
+  private async listVersions(limit = Infinity): Promise<Omit<Version, 'state'>[]> {
+    const versions: Omit<Version, 'state'>[] = [];
+    let startAfter: string | undefined;
+    while (versions.length < limit) {
+      const batch = await this.ctx.storage.list<Version>({
+        prefix: 'version:', limit: 1, ...(startAfter ? { startAfter } : {}),
+      });
+      if (!batch.size) break;
+      for (const [key, { id, name, created_at }] of batch) {
+        versions.push({ id, name, created_at });
+        startAfter = key;
+      }
+    }
+    return versions;
   }
 
   private async restoreVersion(id: string, actor: string, role: Role): Promise<Response> {
@@ -247,8 +291,7 @@ export class Board extends DurableObject<Env> {
     const restore: Restore = {
       id: crypto.randomUUID(), version_id: id, actor_id: actor, actor_role: role, created_at: Date.now(),
     };
-    await this.commit(candidate, { [`restore:${restore.id}`]: restore });
-    return Response.json({ id: restore.id });
+    return (await this.commit(candidate, { [`restore:${restore.id}`]: restore })) ?? Response.json({ id: restore.id });
   }
 
   private async mutate(
@@ -288,7 +331,8 @@ export class Board extends DurableObject<Env> {
             object.set('deleted', false);
             object.delete('deletion_origin');
           });
-          await this.commit(candidate, {});
+          const failure = await this.commit(candidate, {});
+          if (failure) return failure;
         }
         return Response.json({ id });
       }
@@ -316,16 +360,21 @@ export class Board extends DurableObject<Env> {
         }
       }
     });
-    await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {});
-    return Response.json({ id });
+    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ?? Response.json({ id });
   }
 
-  private async commit(candidate: Y.Doc, records: Record<string, unknown>): Promise<void> {
-    const update = Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(this.doc));
+  private async commit(candidate: Y.Doc, records: Record<string, unknown>): Promise<Response | null> {
+    let update: Uint8Array;
     try {
+      const snapshot = Y.encodeStateAsUpdate(candidate);
+      if (snapshot.byteLength > maxBoardStateBytes) {
+        candidate.destroy();
+        return new Response('Board state exceeds 7 MiB', { status: 507 });
+      }
+      update = Y.encodeStateAsUpdate(candidate, Y.encodeStateVector(this.doc));
       if (this.updateCount === updatesPerSnapshot - 1) {
         await this.ctx.storage.transaction(async (storage) => {
-          await storage.put('document', Y.encodeStateAsUpdate(candidate));
+          await storage.put('document', snapshot);
           if (Object.keys(records).length) await storage.put(records);
           await storage.delete(Array.from({ length: this.updateCount }, (_, index) => updateKey(index)));
         });
@@ -344,6 +393,7 @@ export class Board extends DurableObject<Env> {
     this.doc.destroy();
     this.doc = candidate;
     this.broadcast(update);
+    return null;
   }
 
   private send(socket: WebSocket, message: string | Uint8Array): void {
@@ -413,6 +463,22 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/api/eval/session' && request.method === 'POST') {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
+      let success: boolean;
+      try {
+        ({ success } = await env.EVAL_SESSION_RATE_LIMITER.limit({
+          key: request.headers.get('cf-connecting-ip') || 'unknown',
+        }));
+      } catch (error) {
+        console.error('Unable to check evaluation session rate limit', error);
+        return new Response('Evaluation session limit unavailable', {
+          status: 503, headers: { 'cache-control': 'no-store', 'retry-after': '60' },
+        });
+      }
+      if (!success) {
+        return new Response('Too many evaluation sessions', {
+          status: 429, headers: { 'cache-control': 'no-store', 'retry-after': '60' },
+        });
+      }
       const id = env.BOARDS.newUniqueId();
       const response = await env.BOARDS.get(id).fetch('https://board.internal/session', { method: 'POST' });
       if (!response.ok) return new Response('Unable to create board', { status: 500 });

@@ -347,6 +347,122 @@ test('a local storage failure keeps the unsaved text visible', async ({ browser,
   await page.close();
 });
 
+test('an oversized offline object stays in the input instead of entering the sync queue', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.context().setOffline(true);
+  await page.getByLabel('New sticky').fill('é'.repeat(131_072));
+  await page.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(page.getByRole('alert')).toContainText('exceeds the 256 KiB limit');
+  await expect(page.getByLabel('New sticky')).toHaveValue('é'.repeat(131_072));
+  await expect(page.getByText('Text in input is not saved', { exact: true })).toBeVisible();
+  await page.close();
+});
+
+for (const [status, message] of [
+  [413, 'exceeds the server size limit'],
+  [507, "would exceed the board's 7 MiB limit"],
+] as const) test(`a ${status}-rejected pending object remains local without blocking later objects`, async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const page = await browser.newPage();
+  let rejectedAttempts = 0;
+  let reject = true;
+  await page.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
+    if (reject && route.request().method() === 'POST' && route.request().postDataJSON().text === 'Rejected change') {
+      rejectedAttempts++;
+      await route.fulfill({ status, body: 'Rejected' });
+    } else {
+      await route.continue();
+    }
+  });
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByText('Offline ready', { exact: true })).toBeVisible();
+  await page.getByLabel('New sticky').fill('Rejected change');
+  await page.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(page.getByRole('alert')).toContainText(message);
+  await page.waitForTimeout(5500);
+  expect(rejectedAttempts).toBe(1);
+  await page.getByLabel('New sticky').fill('Valid later change');
+  await expect(page.getByText('Text in input is not saved', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(page.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const value: { objects: { text: string }[] } = await list.json();
+    return value.objects.map((object) => object.text);
+  }).toEqual(['Valid later change']);
+  await expect(page.getByRole('alert')).toContainText(message);
+  await page.context().setOffline(true);
+  await page.reload();
+  await expect(page.getByText('Rejected change', { exact: true })).toBeVisible();
+  await expect(page.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  reject = false;
+  await page.context().setOffline(false);
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible({ timeout: 15_000 });
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const value: { objects: { text: string }[] } = await list.json();
+  expect(value.objects.map((object) => object.text).sort()).toEqual(['Rejected change', 'Valid later change']);
+  await page.close();
+});
+
+test('a capacity-rejected restore reports that it was not applied', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.owner_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByLabel('Version name').fill('Baseline');
+  await page.getByRole('button', { name: 'Save version' }).click();
+  await expect(page.getByRole('button', { name: 'Restore Baseline' })).toBeVisible();
+  await page.route(`**/api/boards/${session.board_id}/versions/*/restore`, (route) =>
+    route.fulfill({ status: 507, body: 'Board state exceeds 7 MiB' }));
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Restore Baseline' }).click();
+  await expect(page.getByText("Restore was not applied: it would exceed the board's 7 MiB limit.")).toBeVisible();
+  await page.close();
+});
+
+test('closing a board warns before discarding unsaved input', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  async function open() {
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(session.editor_token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await open();
+  await page.getByLabel('New sticky').fill('Unsaved draft');
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await page.getByRole('button', { name: 'Close board' }).click();
+  await expect(page.getByLabel('New sticky')).toHaveValue('Unsaved draft');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Close board' }).click();
+  await open();
+  await expect(page.getByLabel('New sticky')).toHaveValue('');
+  await page.close();
+});
+
 test('closing a board preserves pending edits for the same identity only', async ({ browser, request }) => {
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
@@ -372,6 +488,33 @@ test('closing a board preserves pending edits for the same identity only', async
   await open(session.editor_token);
   await expect(page.getByText('Pending for editor', { exact: true })).toBeVisible();
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
+  await page.close();
+});
+
+test('a full version history explains how to save after deleting a version', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string } = await response.json();
+  for (let index = 0; index < 10; index++) {
+    const saved = await request.post(`/api/boards/${session.board_id}/versions`, {
+      headers: { authorization: `Bearer ${session.owner_token}` }, data: { name: `Version ${index}` },
+    });
+    expect(saved.ok()).toBe(true);
+  }
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.owner_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByRole('button', { name: 'Delete Version 0' })).toBeVisible();
+  await page.getByLabel('Version name').fill('New version');
+  await page.getByRole('button', { name: 'Save version' }).click();
+  await expect(page.getByText('Board has reached the 10-version limit. Delete a version before saving another.')).toBeVisible();
+  await expect(page.getByLabel('Version name')).toHaveValue('New version');
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Delete Version 0' }).click();
+  await expect(page.getByRole('button', { name: 'Delete Version 0' })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save version' }).click();
+  await expect(page.getByRole('button', { name: 'Restore New version' })).toBeVisible();
   await page.close();
 });
 

@@ -6,6 +6,13 @@
   "vars": {
     "EVAL_ENABLED": "false"
   },
+  "ratelimits": [
+    {
+      "name": "EVAL_SESSION_RATE_LIMITER",
+      "namespace_id": "1673379631",
+      "simple": { "limit": 60, "period": 60 }
+    }
+  ],
   "durable_objects": {
     "bindings": [
       { "name": "BOARDS", "class_name": "Board" }

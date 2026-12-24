@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Ellipse, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import * as Y from 'yjs';
-import { objectTypes, readObjects, type BoardObject } from '../shared/board';
+import { maxObjectRequestBytes, objectTypes, readObjects, versionLimitError, type BoardObject } from '../shared/board';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingObject } from './pending';
 
@@ -11,6 +11,9 @@ type Cursor = { name: Role; x: number; y: number };
 type Version = { id: string; name: string; created_at: number };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
 type History = { versions: Version[]; restores: Restore[] };
+
+const oversizedPendingError = 'A saved change exceeds the server size limit. It remains on this device and was not applied.';
+const capacityPendingError = "A saved change would exceed the board's 7 MiB limit. It remains on this device and was not applied.";
 
 function isRole(value: unknown): value is Role {
   return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
@@ -86,6 +89,7 @@ export function App() {
   const [viewport, setViewport] = useState({ x: 0, y: 0, scale: 1 });
   const socketRef = useRef<WebSocket | null>(null);
   const lastCursor = useRef(0);
+  const rejectedPending = useRef(new Map<string, string>());
 
   useEffect(() => {
     try {
@@ -352,7 +356,13 @@ export function App() {
 
   useEffect(() => {
     if (!session || !localReady || status !== 'Connected') return;
-    const item = pending.find((change) => !change.sent);
+    const rejected = pending.find((change) => !change.sent && rejectedPending.current.has(change.id));
+    const pendingError = rejected && rejectedPending.current.get(rejected.id);
+    setError((message) => {
+      if (!message || message === oversizedPendingError || message === capacityPendingError) return pendingError ?? '';
+      return message;
+    });
+    const item = pending.find((change) => !change.sent && !rejectedPending.current.has(change.id));
     if (!item) return;
     let active = true;
     let retry: number | undefined;
@@ -370,6 +380,14 @@ export function App() {
           body: JSON.stringify(item.input),
           signal: controller.signal,
         });
+        if (response.status === 413 || response.status === 507) {
+          if (!active) return;
+          const message = response.status === 413 ? oversizedPendingError : capacityPendingError;
+          rejectedPending.current.set(item.id, message);
+          setError(message);
+          setPending((current) => [...current]);
+          return;
+        }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const result: unknown = await response.json();
         if (!result || typeof result !== 'object' || !('id' in result) || result.id !== item.id) {
@@ -455,6 +473,10 @@ export function App() {
         },
         sent: false,
       };
+      if (new TextEncoder().encode(JSON.stringify(item.input)).byteLength > maxObjectRequestBytes) {
+        setError('This object exceeds the 256 KiB limit. Your text remains in the input.');
+        return;
+      }
       savePending(session, item);
       setPending((current) => [...current, item]);
       setObjectText('');
@@ -465,7 +487,11 @@ export function App() {
   }
 
   function closeBoard() {
-    if (pending.length && !window.confirm('Pending changes will remain on this device for this identity. Close the board?')) return;
+    const warnings = [
+      pending.length ? 'Pending changes will remain on this device for this identity.' : '',
+      objectText.trim() ? 'Text in the input is not saved and will be lost.' : '',
+    ].filter(Boolean);
+    if (warnings.length && !window.confirm(`${warnings.join(' ')} Close the board?`)) return;
     try {
       sessionStorage.removeItem('mirro:active-board');
     } catch (cause) {
@@ -479,6 +505,8 @@ export function App() {
     setObjects([]);
     setCursors({});
     setPending([]);
+    rejectedPending.current.clear();
+    setObjectText('');
     setHistory({ versions: [], restores: [] });
     setHistoryError('');
     setVersionName('');
@@ -512,6 +540,10 @@ export function App() {
         headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
         body: JSON.stringify({ name: versionName.trim() }),
       });
+      if (response.status === 507 && await response.text() === versionLimitError) {
+        setHistoryError(`${versionLimitError}. Delete a version before saving another.`);
+        return;
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const value: unknown = await response.json();
       if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string') {
@@ -536,6 +568,10 @@ export function App() {
         method: 'POST',
         headers: { 'x-mirro-identity': session.userId },
       });
+      if (response.status === 507) {
+        setHistoryError("Restore was not applied: it would exceed the board's 7 MiB limit.");
+        return;
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const value: unknown = await response.json();
       if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string') {
@@ -631,7 +667,8 @@ export function App() {
                 <button type="submit" disabled={!localReady}>Add {objectType}</button>
                 {localReady && <p role="status">{pending.length
                   ? `${pending.length} ${pending.length === 1 ? 'change' : 'changes'} saved locally`
-                  : 'All changes saved'}</p>}
+                  : objectText.trim() ? 'Text in input is not saved' : 'All changes saved'}</p>}
+                {localReady && pending.length > 0 && objectText.trim() && <p>Text in input is not saved</p>}
                 {pending.some((change) => change.sent) && <p>Waiting for board confirmation</p>}
               </form>
             )}

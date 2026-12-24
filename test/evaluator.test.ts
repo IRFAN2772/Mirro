@@ -261,6 +261,222 @@ it('rejects malformed or invalid objects without changing the board', async () =
   expect(await list.json()).toEqual({ objects: [] });
 });
 
+it('rejects oversized object creates and updates without changing the board', async () => {
+  const sessionResponse = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await sessionResponse.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const object = { type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Original' };
+  const oversized = 'é'.repeat(131_072);
+  const rejectedCreate = await exports.default.fetch(endpoint, {
+    method: 'POST', headers, body: JSON.stringify({ ...object, text: oversized }),
+  });
+  expect(rejectedCreate.status).toBe(413);
+  const created = await exports.default.fetch(endpoint, {
+    method: 'POST', headers, body: JSON.stringify(object),
+  });
+  const { id } = await created.json<{ id: string }>();
+  const rejectedUpdate = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ text: oversized }),
+  });
+  expect(rejectedUpdate.status).toBe(413);
+  const list = await exports.default.fetch(endpoint, { headers });
+  expect(await list.json()).toEqual({ objects: [{ id, ...object }] });
+});
+
+it('accepts a 256 KiB streamed object request and rejects one byte more', async () => {
+  const sessionResponse = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await sessionResponse.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const object = { type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: '😀' };
+  const encoder = new TextEncoder();
+  const filler = 262_144 - encoder.encode(JSON.stringify(object)).byteLength;
+  const payload = encoder.encode(JSON.stringify({ ...object, text: 'a'.repeat(filler) + object.text }));
+  const stream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, bytes.length - 5));
+      controller.enqueue(bytes.subarray(bytes.length - 5));
+      controller.close();
+    },
+  });
+  const accepted = await exports.default.fetch(endpoint, { method: 'POST', headers, body: stream(payload) });
+  expect(accepted.status).toBe(200);
+  const { id } = await accepted.json<{ id: string }>();
+  const list = await exports.default.fetch(endpoint, { headers });
+  const result = await list.json<{ objects: { id: string; text: string }[] }>();
+  expect(result.objects).toEqual([{ id, ...object, text: 'a'.repeat(filler) + object.text }]);
+  const larger = encoder.encode(JSON.stringify({ ...object, text: 'a'.repeat(filler + 1) + object.text }));
+  const rejected = await exports.default.fetch(endpoint, { method: 'POST', headers, body: stream(larger) });
+  expect(rejected.status).toBe(413);
+});
+
+it('preserves a full board and accepts idempotent retries when new changes exceed capacity', async () => {
+  const sessionResponse = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await sessionResponse.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const object = { type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'x'.repeat(260_000) };
+  const key = crypto.randomUUID();
+  const first = await exports.default.fetch(endpoint, {
+    method: 'POST', headers: { ...headers, 'idempotency-key': key }, body: JSON.stringify(object),
+  });
+  expect(first.status).toBe(200);
+  const { id } = await first.json<{ id: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const version = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'Large text' }),
+  });
+  const saved = await version.json<{ id: string }>();
+  const shrink = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ text: 'Original' }),
+  });
+  expect(shrink.status).toBe(200);
+  await shrink.body?.cancel();
+  const large = JSON.stringify(object);
+  for (let i = 0; i < 28; i++) {
+    const response = await exports.default.fetch(endpoint, { method: 'POST', headers, body: large });
+    expect(response.status).toBe(200);
+    await response.body?.cancel();
+  }
+  const connection = await exports.default.fetch(`${root}/sync`, { headers: { ...headers, upgrade: 'websocket' } });
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.binaryType = 'arraybuffer';
+  const message = () => new Promise<ArrayBuffer>((resolve) => {
+    socket.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const initial = message();
+  socket.accept();
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, new Uint8Array(await initial));
+  const next = message();
+  const rejectedKey = crypto.randomUUID();
+  const rejected = await exports.default.fetch(endpoint, {
+    method: 'POST', headers: { ...headers, 'idempotency-key': rejectedKey }, body: large,
+  });
+  expect(rejected.status).toBe(507);
+  expect(await rejected.text()).toBe('Board state exceeds 7 MiB');
+  const rejectedPatch = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ text: 'x'.repeat(260_000) }),
+  });
+  expect(rejectedPatch.status).toBe(507);
+  await rejectedPatch.body?.cancel();
+  const restore = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, { method: 'POST', headers });
+  expect(restore.status).toBe(507);
+  await restore.body?.cancel();
+  const retry = await exports.default.fetch(endpoint, {
+    method: 'POST', headers: { ...headers, 'idempotency-key': key }, body: JSON.stringify(object),
+  });
+  expect(await retry.json()).toEqual({ id });
+  const accepted = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ x: 1 }),
+  });
+  expect(accepted.status).toBe(200);
+  await accepted.body?.cancel();
+  Y.applyUpdate(doc, new Uint8Array(await next));
+  const observed = doc.getMap<Y.Map<unknown>>('objects').get(id);
+  expect(observed?.get('position')).toEqual({ x: 1, y: 0 });
+  expect(observed?.get('text')?.toString()).toBe('Original');
+  expect(doc.getMap('objects').size).toBe(29);
+  socket.close();
+  doc.destroy();
+  const smallerRetry = await exports.default.fetch(endpoint, {
+    method: 'POST', headers: { ...headers, 'idempotency-key': rejectedKey },
+    body: JSON.stringify({ ...object, text: 'Smaller retry' }),
+  });
+  expect(smallerRetry.status).toBe(200);
+  await smallerRetry.body?.cancel();
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const list = await exports.default.fetch(endpoint, { headers });
+  const result = await list.json<{ objects: { id: string; text: string }[] }>();
+  expect(result.objects).toHaveLength(30);
+  expect(result.objects.find((item) => item.id === id)?.text).toBe('Original');
+  const history = await exports.default.fetch(`${root}/versions`, { headers });
+  expect((await history.json<{ restores: unknown[] }>()).restores).toHaveLength(0);
+}, 120_000);
+
+it('accepts the exact state limit but rejects recovery that would exceed it', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const version = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'Empty' }),
+  });
+  const saved = await version.json<{ id: string }>();
+  const key = crypto.randomUUID();
+  const input = { type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Recover me' };
+  const create = (recover = false) => exports.default.fetch(`${root}/objects`, {
+    method: 'POST',
+    headers: { ...headers, 'idempotency-key': key, ...(recover ? { 'x-mirro-recover': 'true' } : {}) },
+    body: JSON.stringify(input),
+  });
+  expect((await (await create()).json<{ id: string }>()).id).toBe(key);
+  const restore = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, { method: 'POST', headers });
+  expect(restore.status).toBe(200);
+  await restore.body?.cancel();
+  const visible = await exports.default.fetch(`${root}/objects`, {
+    method: 'POST', headers, body: JSON.stringify({ ...input, text: 'Visible' }),
+  });
+  const { id } = await visible.json<{ id: string }>();
+  const connection = await exports.default.fetch(`${root}/sync`, { headers: { ...headers, upgrade: 'websocket' } });
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.binaryType = 'arraybuffer';
+  const initial = new Promise<ArrayBuffer>((resolve) => socket.addEventListener('message', (event) => resolve(event.data), { once: true }));
+  socket.accept();
+  const base = new Uint8Array(await initial);
+  socket.close();
+
+  const padded = (length: number) => {
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, base);
+    doc.clientID = 123;
+    doc.getMap('fixture').set('padding', 'x'.repeat(length));
+    const state = Y.encodeStateAsUpdate(doc);
+    doc.destroy();
+    return state;
+  };
+  const sample = padded(7_000_000);
+  const state = padded(7_000_000 + 7_340_032 - sample.byteLength);
+  expect(state.byteLength).toBe(7_340_032);
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await runInDurableObject(board, async (_instance, context) => {
+    await context.storage.put('document', state);
+    const updates = await context.storage.list({ prefix: 'update:' });
+    await context.storage.delete([...updates.keys()]);
+  });
+  await evictDurableObject(board);
+  const unchanged = await exports.default.fetch(`${root}/objects/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ text: 'Visible' }),
+  });
+  expect(unchanged.status).toBe(200);
+  await unchanged.body?.cancel();
+  const rejected = await create(true);
+  expect(rejected.status).toBe(507);
+  await rejected.body?.cancel();
+  expect((await (await create()).json<{ id: string }>()).id).toBe(key);
+  await evictDurableObject(board);
+  const list = await exports.default.fetch(`${root}/objects`, { headers });
+  expect(await list.json()).toMatchObject({ objects: [{ id, text: 'Visible' }] });
+  const history = await exports.default.fetch(`${root}/versions`, { headers });
+  expect((await history.json<{ restores: unknown[] }>()).restores).toHaveLength(1);
+  const over = padded(7_000_001 + 7_340_032 - sample.byteLength);
+  expect(over.byteLength).toBe(7_340_033);
+  await runInDurableObject(board, async (_instance, context) => {
+    await context.storage.put('document', over);
+    const updates = await context.storage.list({ prefix: 'update:' });
+    await context.storage.delete([...updates.keys()]);
+  });
+  await evictDurableObject(board);
+  const overLimit = await exports.default.fetch(`${root}/objects/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ text: 'Visible' }),
+  });
+  expect(overLimit.status).toBe(507);
+  await overLimit.body?.cancel();
+}, 120_000);
+
 it('streams API-created objects to a connected viewer', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
   const session = await response.json<{
@@ -445,6 +661,54 @@ it('keeps test-session creation disabled unless explicitly enabled', async () =>
   expect(response.status).toBe(404);
 });
 
+it('limits session creation separately for each visitor', async () => {
+  const counts = new Map<string, number>();
+  const limiter = {
+    async limit({ key }: { key: string }) {
+      const count = counts.get(key) ?? 0;
+      counts.set(key, count + 1);
+      return { success: count === 0 };
+    },
+  };
+  const create = (ip?: string) => worker.fetch(
+    new Request('http://mirro.test/api/eval/session', {
+      method: 'POST', headers: ip ? { 'cf-connecting-ip': ip } : {},
+    }),
+    { ...env, EVAL_ENABLED: 'true', EVAL_SESSION_RATE_LIMITER: limiter },
+  );
+  expect((await create('192.0.2.1')).status).toBe(200);
+  const limited = await create('192.0.2.1');
+  expect(limited.status).toBe(429);
+  expect(limited.headers.get('retry-after')).toBe('60');
+  expect((await create('192.0.2.2')).status).toBe(200);
+  expect((await create()).status).toBe(200);
+  expect((await create()).status).toBe(429);
+});
+
+it('allows 60 sessions per visitor per minute in the local Worker', async () => {
+  const remaining = 60_000 - (Date.now() % 60_000);
+  if (remaining < 15_000) await new Promise((resolve) => setTimeout(resolve, remaining + 100));
+  const responses = await Promise.all(Array.from({ length: 61 }, () =>
+    exports.default.fetch('http://mirro.test/api/eval/session', {
+      method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.60' },
+    })));
+  expect(responses.filter((response) => response.status === 200)).toHaveLength(60);
+  expect(responses.filter((response) => response.status === 429)).toHaveLength(1);
+}, 60_000);
+
+it('fails closed when the session rate limiter is unavailable', async () => {
+  const response = await worker.fetch(
+    new Request('http://mirro.test/api/eval/session', { method: 'POST' }),
+    {
+      ...env,
+      EVAL_ENABLED: 'true',
+      EVAL_SESSION_RATE_LIMITER: { async limit() { throw new Error('Limiter unavailable'); } },
+    },
+  );
+  expect(response.status).toBe(503);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+});
+
 it('disables previously issued evaluation credentials when evaluation is turned off', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
   const session = await response.json<{ board_id: string; editor_token: string }>();
@@ -562,6 +826,87 @@ it('retains all acknowledged edits across compaction and eviction', async () => 
   const restored = await exports.default.fetch(endpoint, { headers });
   expect((await restored.json<{ objects: { text: string }[] }>()).objects.map((item) => item.text)).toEqual(['Note 0']);
 }, 15_000);
+
+it('limits named versions without deleting existing history and frees capacity on deletion', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const save = (name: string) => exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers, body: JSON.stringify({ name }),
+  });
+  const results = await Promise.all(Array.from({ length: 12 }, (_, index) => save(`Version ${index}`)));
+  expect(results.filter((result) => result.status === 200)).toHaveLength(10);
+  expect(results.filter((result) => result.status === 507)).toHaveLength(2);
+  const ids = await Promise.all(results.filter((result) => result.ok).map(async (result) =>
+    (await result.json<{ id: string }>()).id));
+  await Promise.all(results.filter((result) => !result.ok).map((result) => result.body?.cancel()));
+
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  const legacyId = crypto.randomUUID();
+  await runInDurableObject(board, async (_instance, context) => {
+    const doc = new Y.Doc();
+    await context.storage.put(`version:${legacyId}`, {
+      id: legacyId, name: 'Existing extra version', created_at: 0, state: Y.encodeStateAsUpdate(doc),
+    });
+    doc.destroy();
+  });
+  const list = async () => {
+    const history = await exports.default.fetch(`${root}/versions`, { headers });
+    return history.json<{ versions: { id: string }[] }>();
+  };
+  const before = await list();
+  expect(before.versions).toHaveLength(11);
+  expect(before.versions.map((version) => version.id)).toEqual(expect.arrayContaining([...ids, legacyId]));
+  const restored = await exports.default.fetch(`${root}/versions/${legacyId}/restore`, { method: 'POST', headers });
+  expect(restored.status).toBe(200);
+  await restored.body?.cancel();
+  const remove = (id: string) => exports.default.fetch(`${root}/versions/${id}`, { method: 'DELETE', headers });
+  const removedLegacy = await remove(legacyId);
+  expect(removedLegacy.status).toBe(200);
+  await removedLegacy.body?.cancel();
+  const full = await save('Still full');
+  expect(full.status).toBe(507);
+  await full.body?.cancel();
+  const removed = await remove(ids[0]);
+  expect(removed.status).toBe(200);
+  await removed.body?.cancel();
+  const replacement = await save('Replacement');
+  expect(replacement.status).toBe(200);
+  await replacement.body?.cancel();
+  await evictDurableObject(board);
+  const after = await list();
+  expect(after.versions).toHaveLength(10);
+  expect(after.versions.map((version) => version.id)).toEqual(expect.arrayContaining(ids.slice(1)));
+});
+
+it('lists ten near-capacity versions', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  const doc = new Y.Doc();
+  doc.getMap('fixture').set('padding', 'x'.repeat(7_000_000));
+  const state = Y.encodeStateAsUpdate(doc);
+  doc.destroy();
+  await runInDurableObject(board, async (_instance, context) => {
+    await context.storage.put('document', state);
+  });
+  await evictDurableObject(board);
+  for (let index = 0; index < 10; index++) {
+    const saved = await exports.default.fetch(`${root}/versions`, {
+      method: 'POST', headers, body: JSON.stringify({ name: `Large ${index}` }),
+    });
+    expect(saved.status).toBe(200);
+    await saved.body?.cancel();
+  }
+  const history = await exports.default.fetch(`${root}/versions`, { headers });
+  const value = await history.json<{ versions: { name: string }[] }>();
+  expect(value.versions.map((version) => version.name).sort()).toEqual(
+    Array.from({ length: 10 }, (_, index) => `Large ${index}`),
+  );
+}, 120_000);
 
 it('restores a named version for all board readers and retains it after eviction', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
