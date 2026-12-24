@@ -948,8 +948,6 @@ export class Board extends DurableObject<Env> {
   private async mutate(
     id: string, patch: boolean, input: unknown, actor: string, intentId: string | null, recover: boolean,
   ): Promise<Response> {
-    const current = patch && readObjects(this.doc).find((object) => object.id === id);
-    if (patch && !current) return new Response('Not found', { status: 404 });
     let fields: string[] = [];
     if (patch) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
@@ -999,6 +997,15 @@ export class Board extends DurableObject<Env> {
       if (!patch && this.doc.getMap('objects').has(id)) {
         return new Response('Object ID already used', { status: 409 });
       }
+    }
+    const current = patch && readObjects(this.doc).find((object) => object.id === id);
+    if (patch && !current) {
+      return recover
+        ? Response.json({
+          code: 'edit_target_unavailable',
+          message: 'The edit target was removed by a board restore.',
+        }, { status: 409 })
+        : new Response('Not found', { status: 404 });
     }
     if (patch) input = { ...current, ...(input as Record<string, unknown>) };
     if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });

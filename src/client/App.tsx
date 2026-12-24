@@ -492,7 +492,12 @@ export function App() {
         }
         if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 409) {
           if (!active) return;
-          const message = 'A saved change was rejected by the server. It remains on this device and was not applied.';
+          const conflict = response.status === 409
+            ? await response.clone().json().catch(() => null) as { code?: unknown } | null
+            : null;
+          const message = item.kind === 'edit' && conflict?.code === 'edit_target_unavailable'
+            ? 'A saved edit conflicts with the restored board because its object no longer exists. It remains on this device.'
+            : 'A saved change was rejected by the server. It remains on this device and was not applied.';
           rejectedPending.current.set(item.id, message);
           setError(message);
           setPending((current) => [...current]);
@@ -602,6 +607,19 @@ export function App() {
     } catch (cause) {
       console.error('Unable to save a local change', cause);
       setError('Unable to save this change locally. Your text remains in the input.');
+    }
+  }
+
+  function discardPending(id: string) {
+    if (!session) return;
+    try {
+      removePending(session, id);
+      rejectedPending.current.delete(id);
+      setPending(readPending(session));
+      setError('');
+    } catch (cause) {
+      console.error('Unable to discard saved change', cause);
+      setError('Unable to discard the saved change. It remains on this device.');
     }
   }
 
@@ -824,6 +842,12 @@ export function App() {
                   : objectText.trim() ? 'Text in input is not saved' : 'All changes saved'}</p>}
                 {localReady && pending.length > 0 && objectText.trim() && <p>Text in input is not saved</p>}
                 {pending.some((change) => change.sent) && <p>Waiting for board confirmation</p>}
+                {pending.filter((change) => rejectedPending.current.has(change.id)).map((change) => (
+                  <div key={change.id}>
+                    <p>{rejectedPending.current.get(change.id)}</p>
+                    <button type="button" onClick={() => discardPending(change.id)}>Discard saved change</button>
+                  </div>
+                ))}
               </form>
             )}
             {canEditObjects && status === 'Offline' && (
