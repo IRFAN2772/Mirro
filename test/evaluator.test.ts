@@ -109,6 +109,55 @@ it('lets an editor update an existing object', async () => {
   });
 });
 
+it('replays an authorized partial edit once without overwriting a remote field', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{
+    board_id: string;
+    owner_token: string;
+    editor_token: string;
+    viewer_token: string;
+  }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const create = await exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Before' }),
+  });
+  const { id } = await create.json<{ id: string }>();
+  const remote = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ text: 'Changed while offline' }),
+  });
+  expect(remote.ok).toBe(true);
+
+  const intent = crypto.randomUUID();
+  const offlineEdit = {
+    method: 'PATCH',
+    headers: {
+      authorization: `Bearer ${session.editor_token}`,
+      'idempotency-key': intent,
+      'x-mirro-recover': 'true',
+    },
+    body: JSON.stringify({ x: 75, w: 300 }),
+  };
+  expect((await exports.default.fetch(`${endpoint}/${id}`, offlineEdit)).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${id}`, offlineEdit)).ok).toBe(true);
+
+  const forbidden = await exports.default.fetch(`${endpoint}/${id}`, {
+    ...offlineEdit,
+    headers: { ...offlineEdit.headers, authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(forbidden.status).toBe(403);
+
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toEqual({
+    objects: [{ id, type: 'sticky', x: 75, y: 20, w: 300, h: 100, text: 'Changed while offline' }],
+  });
+});
+
 it('preserves an offline width edit when the server patches only text', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
   const session = await response.json<{ board_id: string; editor_token: string }>();

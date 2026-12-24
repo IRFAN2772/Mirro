@@ -39,6 +39,21 @@ function isRestore(value: unknown): value is Restore {
     'created_at' in value && typeof value.created_at === 'number' && Number.isFinite(value.created_at);
 }
 
+function applyPendingObjects(objects: BoardObject[], pending: PendingObject[]): BoardObject[] {
+  const visible = [...objects];
+  for (const change of pending) {
+    if (change.kind === 'create') {
+      if (!visible.some((object) => object.id === change.id)) {
+        visible.push({ id: change.id, ...change.input });
+      }
+    } else {
+      const index = visible.findIndex((object) => object.id === change.objectId);
+      if (index !== -1) visible[index] = { ...visible[index], ...change.input };
+    }
+  }
+  return visible;
+}
+
 async function fetchHistory(session: Session, signal?: AbortSignal): Promise<History> {
   const response = await fetch(`/api/boards/${session.board}/versions`, {
     headers: { 'x-mirro-identity': session.userId },
@@ -168,13 +183,11 @@ export function App() {
   const [objectType, setObjectType] = useState<BoardObject['type']>('sticky');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [interacting, setInteracting] = useState(false);
-  const [pendingGeometry, setPendingGeometry] = useState<GeometryChange | null>(null);
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [viewport, setViewport] = useState({ x: 0, y: 0, scale: 1 });
   const socketRef = useRef<WebSocket | null>(null);
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
-  const pendingGeometryRef = useRef<GeometryChange | null>(null);
 
   useEffect(() => {
     try {
@@ -315,18 +328,12 @@ export function App() {
           }
           setObjects(next);
           cacheObjects(next);
-          const pending = pendingGeometryRef.current;
-          const pendingObject = pending && next.find((object) => object.id === pending.id);
-          if (pendingObject && Object.entries(pending.patch).every(([field, value]) =>
-            pendingObject[field as keyof GeometryChange['patch']] === value)) {
-            pendingGeometryRef.current = null;
-            setPendingGeometry(null);
-          }
           if (firstMessage) {
             firstMessage = false;
             try {
               const visible = new Set(next.map((object) => object.id));
-              const unseen = readPending(session).filter((item) => item.sent && !visible.has(item.id));
+              const unseen = readPending(session).filter((item) =>
+                item.kind === 'create' && item.sent && !visible.has(item.id));
               if (unseen.length) {
                 unseen.forEach((item) => savePending(session, { ...item, sent: false }));
                 setPending(readPending(session));
@@ -434,7 +441,7 @@ export function App() {
   useEffect(() => {
     if (!session || !localReady || status !== 'Connected') return;
     const saved = new Set(objects.map((object) => object.id));
-    const confirmed = pending.filter((item) => item.sent && saved.has(item.id));
+    const confirmed = pending.filter((item) => item.kind === 'create' && item.sent && saved.has(item.id));
     if (!confirmed.length) return;
     try {
       confirmed.forEach((item) => removePending(session, item.id));
@@ -461,8 +468,11 @@ export function App() {
     const controller = new AbortController();
     const send = async () => {
       try {
-        const response = await fetch(`/api/boards/${session.board}/objects`, {
-          method: 'POST',
+        const path = item.kind === 'create'
+          ? `/api/boards/${session.board}/objects`
+          : `/api/boards/${session.board}/objects/${item.objectId}`;
+        const response = await fetch(path, {
+          method: item.kind === 'create' ? 'POST' : 'PATCH',
           headers: {
             'content-type': 'application/json',
             'idempotency-key': item.id,
@@ -480,14 +490,29 @@ export function App() {
           setPending((current) => [...current]);
           return;
         }
+        if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 409) {
+          if (!active) return;
+          const message = 'A saved change was rejected by the server. It remains on this device and was not applied.';
+          rejectedPending.current.set(item.id, message);
+          setError(message);
+          setPending((current) => [...current]);
+          return;
+        }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const result: unknown = await response.json();
-        if (!result || typeof result !== 'object' || !('id' in result) || result.id !== item.id) {
+        const acknowledgedId = item.kind === 'create' ? item.id : item.objectId;
+        if (!result || typeof result !== 'object' || !('id' in result) || result.id !== acknowledgedId) {
           throw new Error('Invalid acknowledgement');
         }
         if (!active) return;
-        const current = readPending(session).find((change) => change.id === item.id);
-        if (current) savePending(session, { ...current, sent: true });
+        if (item.kind === 'create') {
+          const current = readPending(session).find((change) => change.id === item.id);
+          if (current) savePending(session, { ...current, sent: true });
+        } else {
+          removePending(session, item.id);
+          setObjects((current) => current.map((object) =>
+            object.id === item.objectId ? { ...object, ...item.input } : object));
+        }
         setPending(readPending(session));
         setError((message) => message.startsWith('Unable to sync pending changes.') ? '' : message);
       } catch (cause) {
@@ -558,12 +583,14 @@ export function App() {
     setError('');
     try {
       const item: PendingObject = {
+        kind: 'create',
         id: crypto.randomUUID(),
         input: {
           type: objectType, x: 80 + (objects.length + pending.length) * 20,
           y: 80 + (objects.length + pending.length) * 20, w: 200, h: 120, text: objectText.trim(),
         },
         sent: false,
+        createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)),
       };
       if (new TextEncoder().encode(JSON.stringify(item.input)).byteLength > maxContentRequestBytes) {
         setError('This object exceeds the 256 KiB limit. Your text remains in the input.');
@@ -578,50 +605,31 @@ export function App() {
     }
   }
 
-  async function commitGeometry(change: GeometryChange) {
+  function commitGeometry(change: GeometryChange) {
     setInteracting(false);
-    if (!session || session.role === 'commenter' || session.role === 'viewer') return;
-    const current = objects.find((object) => object.id === change.id);
+    if (!session || !localReady || session.role === 'commenter' || session.role === 'viewer') return;
+    const current = applyPendingObjects(objects, pending).find((object) => object.id === change.id);
     if (!current) {
       setError('This object is not yet confirmed by the server and cannot be edited.');
       return;
     }
-    if (status !== 'Connected' || !navigator.onLine) {
-      setError('Existing objects can only be moved or resized while connected. Reconnect before editing them.');
-      return;
-    }
-    if (pendingGeometryRef.current) return;
     if (Object.entries(change.patch).every(([field, value]) =>
       current[field as keyof GeometryChange['patch']] === value)) return;
-    pendingGeometryRef.current = change;
-    setPendingGeometry(change);
     setError('');
     try {
-      const response = await fetch(`/api/boards/${session.board}/objects/${change.id}`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
-        body: JSON.stringify(change.patch),
-      });
-      if (response.status === 413) throw new Error('The object update exceeds the 256 KiB server limit.');
-      if (response.status === 507) throw new Error("The object update would exceed the board's 7 MiB limit.");
-      if (!response.ok) throw new Error(`The object update was rejected (HTTP ${response.status}).`);
-      const result: unknown = await response.json();
-      if (!result || typeof result !== 'object' || !('id' in result) || result.id !== change.id) {
-        throw new Error('Invalid object update acknowledgement');
-      }
-      if (pendingGeometryRef.current === change) {
-        pendingGeometryRef.current = null;
-        setPendingGeometry(null);
-      }
+      const item: PendingObject = {
+        kind: 'edit',
+        id: crypto.randomUUID(),
+        objectId: change.id,
+        input: change.patch,
+        sent: false,
+        createdAt: Math.max(Date.now(), ...pending.map((item) => item.createdAt + 1)),
+      };
+      savePending(session, item);
+      setPending((current) => [...current, item]);
     } catch (cause) {
-      console.error('Unable to save object geometry', cause);
-      if (pendingGeometryRef.current === change) {
-        pendingGeometryRef.current = null;
-        setPendingGeometry(null);
-      }
-      setError(cause instanceof Error && (
-        cause.message.startsWith('The object update')
-      ) ? cause.message : 'Could not confirm the object change. It may have been applied; the authoritative board remains visible. Reconnect before checking or retrying.');
+      console.error('Unable to save object change locally', cause);
+      setError('Unable to save this object change locally. Reconnect and try again.');
     }
   }
 
@@ -657,8 +665,6 @@ export function App() {
     setViewport({ x: 0, y: 0, scale: 1 });
     setSelectedId(null);
     setInteracting(false);
-    pendingGeometryRef.current = null;
-    setPendingGeometry(null);
   }
 
   async function refreshHistory() {
@@ -757,13 +763,9 @@ export function App() {
   }
 
   const savedIds = new Set(objects.map((object) => object.id));
-  const visibleObjects = objects.concat(
-    pending.filter((item) => !savedIds.has(item.id)).map((item) => ({ id: item.id, ...item.input })),
-  );
+  const visibleObjects = applyPendingObjects(objects, pending);
   const selectedObject = visibleObjects.find((object) => object.id === selectedId);
-  const selectedGeometry = selectedObject
-    ? { ...selectedObject, ...(pendingGeometry?.id === selectedId ? pendingGeometry.patch : {}) }
-    : undefined;
+  const selectedGeometry = selectedObject;
   const canEditObjects = session?.role === 'owner' || session?.role === 'editor';
   const width = Math.max(size.width - 320, 320);
   const height = Math.max(size.height - 76, 320);
@@ -805,7 +807,7 @@ export function App() {
           <>
             <h1>Live board</h1>
             <p className="meta">{session.role} access</p>
-            <button type="button" onClick={closeBoard} disabled={historyBusy || !!pendingGeometry}>Close board</button>
+            <button type="button" onClick={closeBoard} disabled={historyBusy}>Close board</button>
             {sessionSaved && serviceWorkerReady && cacheReady && localReady && <p>Offline ready</p>}
             {(session.role === 'owner' || session.role === 'editor') && (
               <form onSubmit={addObject} className="form">
@@ -825,7 +827,7 @@ export function App() {
               </form>
             )}
             {canEditObjects && status === 'Offline' && (
-              <p className="edit-warning">Existing objects can only be moved or resized while connected.</p>
+              <p className="edit-warning">Move and resize changes are saved on this device until reconnect.</p>
             )}
             <h2>Board objects <span>{visibleObjects.length}</span></h2>
             <ul className="object-list">
@@ -847,7 +849,6 @@ export function App() {
                   x {Math.round(selectedGeometry.x)}, y {Math.round(selectedGeometry.y)}, {Math.round(selectedGeometry.w)} × {Math.round(selectedGeometry.h)}
                 </output>
                 {!canEditObjects && <small>Read only</small>}
-                {pendingGeometry && <small>Saving object change…</small>}
               </p>
             )}
             <AiPanel
@@ -863,7 +864,7 @@ export function App() {
               {(session.role === 'owner' || session.role === 'editor') && (
                 <form onSubmit={saveVersion} className="form">
                   <label>Version name<input value={versionName} onChange={(event) => setVersionName(event.target.value)} required /></label>
-                  <button type="submit" disabled={historyBusy || !!pendingGeometry || status !== 'Connected' || !localReady || pending.length > 0}>Save version</button>
+                  <button type="submit" disabled={historyBusy || status !== 'Connected' || !localReady || pending.length > 0}>Save version</button>
                 </form>
               )}
               <ul className="version-list">
@@ -873,7 +874,7 @@ export function App() {
                     {(session.role === 'owner' || session.role === 'editor') && (
                       <div className="version-actions">
                         <button type="button" aria-label={`Restore ${version.name}`} onClick={() => void restoreVersion(version)}
-                          disabled={historyBusy || !!pendingGeometry || status !== 'Connected' || !localReady || pending.length > 0}>Restore</button>
+                          disabled={historyBusy || status !== 'Connected' || !localReady || pending.length > 0}>Restore</button>
                         <button type="button" aria-label={`Delete ${version.name}`} onClick={() => void deleteVersion(version)}
                           disabled={historyBusy || status !== 'Connected'}>Delete</button>
                       </div>
@@ -914,7 +915,7 @@ export function App() {
             y={viewport.y}
             scaleX={viewport.scale}
             scaleY={viewport.scale}
-            draggable={!interacting && !pendingGeometry}
+            draggable={!interacting}
             onMouseDown={(event) => {
               if (event.target === event.target.getStage()) setSelectedId(null);
             }}
@@ -948,9 +949,9 @@ export function App() {
                   <BoardShape
                     key={object.id}
                     object={object}
-                    geometry={{ ...object, ...(pendingGeometry?.id === object.id ? pendingGeometry.patch : {}) }}
+                    geometry={object}
                     selected={selectedId === object.id}
-                    editable={!!canEditObjects && confirmed && status === 'Connected' && !pendingGeometry}
+                    editable={!!canEditObjects && confirmed}
                     onSelect={() => setSelectedId(object.id)}
                     onInteractionStart={() => setInteracting(true)}
                     onInteractionEnd={(change) => void commitGeometry(change)}

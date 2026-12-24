@@ -20,7 +20,7 @@ export type Env = {
 };
 
 type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
-type CreateIntent = { actor: string; input: string };
+type ObjectIntent = { actor: string; input: string; operation?: 'create' | 'edit'; target?: string };
 type Presence = { id: string; identity: string; role: Role; x?: number; y?: number };
 type Version = { id: string; name: string; created_at: number; state: Uint8Array };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
@@ -98,6 +98,13 @@ function boardId(namespace: DurableObjectNamespace<Board>, value: string): Durab
 async function tokenKey(token: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
   return `token:${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function objectIntentInput(input: Record<string, unknown>, patch: boolean): string {
+  if (!patch) {
+    return JSON.stringify([input.type, input.x, input.y, input.w, input.h, input.text]);
+  }
+  return JSON.stringify(Object.keys(input).sort().map((key) => [key, input[key]]));
 }
 
 function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
@@ -382,7 +389,7 @@ export class Board extends DurableObject<Env> {
     ) return new Response('Not found', { status: 404 });
     if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
     const intent = request.headers.get('idempotency-key');
-    if (intent !== null && (objectMatch || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(intent))) {
+    if (intent !== null && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(intent)) {
       return new Response('Invalid idempotency key', { status: 400 });
     }
     const recovery = request.headers.get('x-mirro-recover');
@@ -400,7 +407,7 @@ export class Board extends DurableObject<Env> {
       throw error;
     }
     const id = objectMatch ? objectMatch[1] : intent ?? crypto.randomUUID();
-    return this.serialize(() => this.mutate(id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true'));
+    return this.serialize(() => this.mutate(id, Boolean(objectMatch), input, identity, intent, recovery === 'true'));
   }
 
   private async handleAi(
@@ -939,7 +946,7 @@ export class Board extends DurableObject<Env> {
   }
 
   private async mutate(
-    id: string, patch: boolean, input: unknown, actor: string, idempotent: boolean, recover: boolean,
+    id: string, patch: boolean, input: unknown, actor: string, intentId: string | null, recover: boolean,
   ): Promise<Response> {
     const current = patch && readObjects(this.doc).find((object) => object.id === id);
     if (patch && !current) return new Response('Not found', { status: 404 });
@@ -952,17 +959,25 @@ export class Board extends DurableObject<Env> {
       if (!fields.length || fields.some((key) => !['type', 'x', 'y', 'w', 'h', 'text'].includes(key))) {
         return new Response('Invalid object', { status: 400 });
       }
-      input = { ...current, ...input };
     }
-    if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
-    let intent: CreateIntent | undefined;
-    if (idempotent) {
-      intent = { actor, input: JSON.stringify([input.type, input.x, input.y, input.w, input.h, input.text]) };
-      const previous = await this.ctx.storage.get<CreateIntent>(`intent:${id}`);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return new Response('Invalid object', { status: 400 });
+    }
+    const intent: ObjectIntent | undefined = intentId ? {
+      actor,
+      input: objectIntentInput(input as Record<string, unknown>, patch),
+      operation: patch ? 'edit' : 'create',
+      target: patch ? id : undefined,
+    } : undefined;
+    if (intent && intentId) {
+      const previous = await this.ctx.storage.get<ObjectIntent>(`intent:${intentId}`);
       if (previous) {
-        if (previous.actor !== intent.actor || previous.input !== intent.input) {
+        const previousOperation = previous.operation ?? 'create';
+        if (previous.actor !== intent.actor || previous.input !== intent.input ||
+          previousOperation !== intent.operation || previous.target !== intent.target) {
           return new Response('Idempotency key already used', { status: 409 });
         }
+        if (patch) return Response.json({ id });
         const original = this.doc.getMap<Y.Map<unknown>>('objects').get(id);
         if (!original) return new Response('Original object is unavailable', { status: 409 });
         if (recover && original.get('deleted') === true) {
@@ -981,8 +996,12 @@ export class Board extends DurableObject<Env> {
         }
         return Response.json({ id });
       }
-      if (this.doc.getMap('objects').has(id)) return new Response('Object ID already used', { status: 409 });
+      if (!patch && this.doc.getMap('objects').has(id)) {
+        return new Response('Object ID already used', { status: 409 });
+      }
     }
+    if (patch) input = { ...current, ...(input as Record<string, unknown>) };
+    if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
     const candidate = new Y.Doc();
     Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
     candidate.transact(() => {
@@ -1018,7 +1037,8 @@ export class Board extends DurableObject<Env> {
         }
       }
     });
-    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ?? Response.json({ id });
+    return (await this.commit(candidate, intent && intentId ? { [`intent:${intentId}`]: intent } : {})) ??
+      Response.json({ id });
   }
 
   private async commit(candidate: Y.Doc, records: Record<string, unknown>): Promise<Response | null> {
