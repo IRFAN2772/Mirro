@@ -1039,3 +1039,104 @@ test('viewers and commenters can select and pan but cannot mutate objects', asyn
   });
   expect(await list.json()).toMatchObject({ objects: [{ x: 100, y: 100, w: 200, h: 120 }] });
 });
+
+test('an editor can edit text and undo and redo the edit', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const created = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Before' },
+  });
+  expect(created.ok()).toBe(true);
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Select Before' }).click();
+  await page.getByLabel('Selected object text').fill('After');
+  await page.getByRole('button', { name: 'Save text' }).click();
+  await expect(page.getByRole('button', { name: 'Select After' })).toBeVisible();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByRole('button', { name: 'Select Before' })).toBeVisible();
+  await page.getByRole('button', { name: 'Redo' }).click();
+  await expect(page.getByRole('button', { name: 'Select After' })).toBeVisible();
+  const concurrent = await request.patch(`/api/boards/${session.board_id}/objects/${(await created.json<{ id: string }>()).id}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { text: 'Another editor change' },
+  });
+  expect(concurrent.ok()).toBe(true);
+  await expect(page.getByRole('button', { name: 'Select Another editor change' })).toBeVisible();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByRole('alert')).toContainText('changed by someone else');
+  await expect(page.getByRole('button', { name: 'Select Another editor change' })).toBeVisible();
+  await page.close();
+});
+
+test('connectors attach and moving a frame moves its grouped contents', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const create = (data: object) => request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` }, data,
+  });
+  const frame = await create({ type: 'frame', x: 40, y: 40, w: 320, h: 220, text: 'Grouping frame' });
+  const first = await create({ type: 'sticky', x: 90, y: 90, w: 160, h: 100, text: 'First endpoint' });
+  const second = await create({ type: 'rect', x: 500, y: 100, w: 160, h: 100, text: 'Second endpoint' });
+  const connector = await create({ type: 'connector', x: 250, y: 140, w: 250, h: 10, text: 'Relationship' });
+  expect(frame.ok() && first.ok() && second.ok() && connector.ok()).toBe(true);
+  const frameId = (await frame.json<{ id: string }>()).id;
+  const firstId = (await first.json<{ id: string }>()).id;
+  const secondId = (await second.json<{ id: string }>()).id;
+  const connectorId = (await connector.json<{ id: string }>()).id;
+
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Select Relationship' }).click();
+  await page.getByLabel('Connector start').selectOption(firstId);
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const result = await list.json<{ objects: { id: string; startId?: string }[] }>();
+    return result.objects.find((object) => object.id === connectorId)?.startId;
+  }).toBe(firstId);
+  await page.getByLabel('Connector end').selectOption(secondId);
+  await page.getByRole('button', { name: 'Select First endpoint' }).click();
+  await page.getByLabel('Parent frame').selectOption(frameId);
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const result = await list.json<{ objects: { id: string; frameId?: string }[] }>();
+    return result.objects.find((object) => object.id === firstId)?.frameId;
+  }).toBe(frameId);
+  await expect(page.getByText('Saving object change…')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Select Grouping frame' }).click();
+  const moveFrame = await request.patch(`/api/boards/${session.board_id}/objects/${frameId}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { x: 80, y: 65 },
+  });
+  expect(moveFrame.ok()).toBe(true);
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const result = await list.json<{ objects: { id: string; x: number; y: number }[] }>();
+    const note = result.objects.find((object) => object.id === firstId);
+    return note && [Math.round(note.x), Math.round(note.y)];
+  }).toEqual([130, 115]);
+  const cyclic = await request.patch(`/api/boards/${session.board_id}/objects/${frameId}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { frameId },
+  });
+  expect(cyclic.status()).toBe(400);
+  await page.close();
+});

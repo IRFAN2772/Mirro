@@ -110,6 +110,30 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   const text = new Y.Text();
   object.set('text', text);
   text.insert(0, input.text);
+  if (input.startId) object.set('startId', input.startId);
+  if (input.endId) object.set('endId', input.endId);
+  if (input.frameId) object.set('frameId', input.frameId);
+}
+
+function hasValidReferences(doc: Y.Doc): boolean {
+  const objects = readObjects(doc);
+  const byId = new Map(objects.map((object) => [object.id, object]));
+  for (const object of objects) {
+    for (const id of [object.startId, object.endId]) {
+      if (id && (id === object.id || !byId.has(id) || object.type !== 'connector')) return false;
+    }
+    if (!object.frameId) continue;
+    const frame = byId.get(object.frameId);
+    if (frame?.type !== 'frame' || object.frameId === object.id) return false;
+    const visited = new Set([object.id]);
+    let next: BoardObject | undefined = frame;
+    while (next) {
+      if (visited.has(next.id)) return false;
+      visited.add(next.id);
+      next = next.frameId ? byId.get(next.frameId) : undefined;
+    }
+  }
+  return true;
 }
 
 class InvalidRevisionMetadata extends Error {}
@@ -400,7 +424,22 @@ export class Board extends DurableObject<Env> {
       throw error;
     }
     const id = objectMatch ? objectMatch[1] : intent ?? crypto.randomUUID();
-    return this.serialize(() => this.mutate(id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true'));
+    let expected: Record<string, unknown> | undefined;
+    const expectedHeader = request.headers.get('x-mirro-expected');
+    if (expectedHeader) {
+      try {
+        expected = JSON.parse(expectedHeader);
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid object precondition', { status: 400 });
+        throw error;
+      }
+      if (!expected || typeof expected !== 'object' || Array.isArray(expected)) {
+        return new Response('Invalid object precondition', { status: 400 });
+      }
+    }
+    return this.serialize(() => this.mutate(
+      id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true', expected,
+    ));
   }
 
   private async handleAi(
@@ -940,8 +979,9 @@ export class Board extends DurableObject<Env> {
 
   private async mutate(
     id: string, patch: boolean, input: unknown, actor: string, idempotent: boolean, recover: boolean,
+    expected?: Record<string, unknown>,
   ): Promise<Response> {
-    const current = patch && readObjects(this.doc).find((object) => object.id === id);
+    const current = patch ? readObjects(this.doc).find((object) => object.id === id) : undefined;
     if (patch && !current) return new Response('Not found', { status: 404 });
     let fields: string[] = [];
     if (patch) {
@@ -949,15 +989,35 @@ export class Board extends DurableObject<Env> {
         return new Response('Invalid object', { status: 400 });
       }
       fields = Object.keys(input);
-      if (!fields.length || fields.some((key) => !['type', 'x', 'y', 'w', 'h', 'text'].includes(key))) {
+      if (!fields.length || fields.some((key) =>
+        !['type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId'].includes(key))) {
         return new Response('Invalid object', { status: 400 });
       }
-      input = { ...current, ...input };
+      if (expected) {
+        const expectedFields = Object.keys(expected);
+        if (expectedFields.length !== fields.length || expectedFields.some((field) => {
+          if (!fields.includes(field)) return true;
+          const actual = current![field as keyof BoardObject];
+          const wanted = expected[field];
+          return wanted !== (actual ?? null);
+        })) return new Response('Object changed after the operation', { status: 409 });
+      }
+      const merged: Record<string, unknown> = { ...current, ...(input as Record<string, unknown>) };
+      for (const field of ['startId', 'endId', 'frameId'] as const) {
+        if (merged[field] === null) delete merged[field];
+      }
+      input = merged;
     }
     if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
     let intent: CreateIntent | undefined;
     if (idempotent) {
-      intent = { actor, input: JSON.stringify([input.type, input.x, input.y, input.w, input.h, input.text]) };
+      intent = {
+        actor,
+        input: JSON.stringify([
+          input.type, input.x, input.y, input.w, input.h, input.text,
+          input.startId, input.endId, input.frameId,
+        ]),
+      };
       const previous = await this.ctx.storage.get<CreateIntent>(`intent:${id}`);
       if (previous) {
         if (previous.actor !== intent.actor || previous.input !== intent.input) {
@@ -1017,7 +1077,39 @@ export class Board extends DurableObject<Env> {
           markObjectChanged(object, 'text');
         }
       }
+      for (const field of ['startId', 'endId', 'frameId'] as const) {
+        if (!fields.includes(field)) continue;
+        if (input[field] === null || input[field] === undefined) object.delete(field);
+        else object.set(field, input[field]);
+      }
+      if ((fields.includes('x') || fields.includes('y')) && input.type === 'frame') {
+        const dx = input.x - current!.x;
+        const dy = input.y - current!.y;
+        if (dx || dy) {
+          const queue = [id];
+          const objects = candidate.getMap<Y.Map<unknown>>('objects');
+          while (queue.length) {
+            const parent = queue.shift()!;
+            for (const [childId, child] of objects) {
+              if (child.get('frameId') !== parent) continue;
+              const position = child.get('position');
+              if (!position || typeof position !== 'object' ||
+                !('x' in position) || !('y' in position) ||
+                typeof position.x !== 'number' || typeof position.y !== 'number') {
+                throw new Error('Invalid stored board position');
+              }
+              child.set('position', { x: position.x + dx, y: position.y + dy });
+              markObjectChanged(child, 'position');
+              queue.push(childId);
+            }
+          }
+        }
+      }
     });
+    if (!hasValidReferences(candidate)) {
+      candidate.destroy();
+      return new Response('Invalid connector or frame reference', { status: 400 });
+    }
     return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ?? Response.json({ id });
   }
 

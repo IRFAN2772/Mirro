@@ -13,6 +13,9 @@ export type BoardObject = {
   w: number;
   h: number;
   text: string;
+  startId?: string;
+  endId?: string;
+  frameId?: string;
 };
 
 export type ObjectInput = Omit<BoardObject, 'id'>;
@@ -29,7 +32,9 @@ export function isObjectInput(value: unknown): value is ObjectInput {
     typeof object.h === 'number' && Number.isFinite(object.h) &&
     object.w > 0 &&
     object.h > 0 &&
-    typeof object.text === 'string'
+    typeof object.text === 'string' &&
+    ['startId', 'endId', 'frameId'].every((key) =>
+      object[key] === undefined || typeof object[key] === 'string')
   );
 }
 
@@ -57,6 +62,9 @@ export function readObjects(doc: Y.Doc): BoardObject[] {
       w: object.get('w'),
       h: object.get('h'),
       text: text.toString(),
+      ...(typeof object.get('startId') === 'string' ? { startId: object.get('startId') as string } : {}),
+      ...(typeof object.get('endId') === 'string' ? { endId: object.get('endId') as string } : {}),
+      ...(typeof object.get('frameId') === 'string' ? { frameId: object.get('frameId') as string } : {}),
     };
     if (!isObjectInput(value)) throw new Error('Invalid stored board object');
     result.push({ ...value, id });

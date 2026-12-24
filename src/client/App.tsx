@@ -14,7 +14,11 @@ type Version = { id: string; name: string; created_at: number };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
 type History = { versions: Version[]; restores: Restore[] };
 type Geometry = Pick<BoardObject, 'id' | 'x' | 'y' | 'w' | 'h'>;
-type GeometryChange = { id: string; patch: Partial<Pick<Geometry, 'x' | 'y' | 'w' | 'h'>> };
+type ObjectPatch =
+  Partial<Pick<BoardObject, 'type' | 'x' | 'y' | 'w' | 'h' | 'text'>> &
+  { startId?: string | null; endId?: string | null; frameId?: string | null };
+type GeometryChange = { id: string; patch: ObjectPatch };
+type UndoEntry = { id: string; before: ObjectPatch; after: ObjectPatch };
 
 const oversizedPendingError = 'A saved change exceeds the server size limit. It remains on this device and was not applied.';
 const capacityPendingError = "A saved change would exceed the board's 7 MiB limit. It remains on this device and was not applied.";
@@ -55,9 +59,10 @@ async function fetchHistory(session: Session, signal?: AbortSignal): Promise<His
 }
 
 function BoardShape({
-  object, geometry, selected, editable, onSelect, onInteractionStart, onInteractionEnd,
+  object, objects, geometry, selected, editable, onSelect, onInteractionStart, onInteractionEnd,
 }: {
   object: BoardObject;
+  objects: BoardObject[];
   geometry?: Geometry;
   selected: boolean;
   editable: boolean;
@@ -71,6 +76,14 @@ function BoardShape({
   const interactionAnchor = useRef<string | null>(null);
   const { text, type } = object;
   const { x, y, w, h } = geometry ?? object;
+  const start = object.startId ? objects.find((candidate) => candidate.id === object.startId) : undefined;
+  const end = object.endId ? objects.find((candidate) => candidate.id === object.endId) : undefined;
+  const linePoints = [
+    (start ? start.x + start.w / 2 : x) - x,
+    (start ? start.y + start.h / 2 : y) - y,
+    (end ? end.x + end.w / 2 : x + w) - x,
+    (end ? end.y + end.h / 2 : y + h) - y,
+  ];
 
   useEffect(() => {
     transformer.current?.nodes(selected && editable && group.current ? [group.current] : []);
@@ -98,10 +111,13 @@ function BoardShape({
         {type === 'ellipse' ? (
           <Ellipse x={w / 2} y={h / 2} radiusX={w / 2} radiusY={h / 2} fill="#e1e8ff" stroke="#6472b5" />
         ) : type === 'connector' ? (
-          <Line points={[0, 0, w, h]} stroke="#495278" strokeWidth={2} />
+          <Line points={linePoints} stroke="#495278" strokeWidth={2} hitStrokeWidth={12} />
         ) : type !== 'text' ? (
-          <Rect width={w} height={h} fill={type === 'sticky' ? '#fff1aa' : '#f0f3ff'} stroke="#a8aed0" dash={type === 'frame' ? [6, 4] : undefined} cornerRadius={4} />
+          <Rect width={w} height={h}
+            fill={type === 'sticky' ? '#fff1aa' : '#f0f3ff'} opacity={type === 'frame' ? 0.12 : 1}
+            stroke="#a8aed0" dash={type === 'frame' ? [6, 4] : undefined} cornerRadius={4} />
         ) : null}
+        {type === 'frame' && <Rect width={w} height={28} fill="#dfe4ff" />}
         <Text x={10} y={10} width={Math.max(w - 20, 1)} text={text} fontSize={15} fill="#202640" />
       </Group>
       {selected && editable && (
@@ -167,6 +183,9 @@ export function App() {
   const [objectText, setObjectText] = useState('');
   const [objectType, setObjectType] = useState<BoardObject['type']>('sticky');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedText, setSelectedText] = useState('');
+  const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
+  const [redoStack, setRedoStack] = useState<UndoEntry[]>([]);
   const [interacting, setInteracting] = useState(false);
   const [pendingGeometry, setPendingGeometry] = useState<GeometryChange | null>(null);
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
@@ -175,6 +194,11 @@ export function App() {
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
   const pendingGeometryRef = useRef<GeometryChange | null>(null);
+
+  useEffect(() => {
+    const selected = objects.find((object) => object.id === selectedId);
+    setSelectedText(selected?.text ?? '');
+  }, [objects, selectedId]);
 
   useEffect(() => {
     try {
@@ -578,52 +602,97 @@ export function App() {
     }
   }
 
-  async function commitGeometry(change: GeometryChange) {
-    setInteracting(false);
-    if (!session || session.role === 'commenter' || session.role === 'viewer') return;
-    const current = objects.find((object) => object.id === change.id);
-    if (!current) {
-      setError('This object is not yet confirmed by the server and cannot be edited.');
-      return;
-    }
+  async function commitObjectPatch(id: string, patch: ObjectPatch, expected?: ObjectPatch, record = true) {
+    const current = objects.find((object) => object.id === id);
+    if (!current) return false;
+    if (!session || session.role === 'commenter' || session.role === 'viewer') return false;
     if (status !== 'Connected' || !navigator.onLine) {
-      setError('Existing objects can only be moved or resized while connected. Reconnect before editing them.');
-      return;
+      setError('Existing objects can only be edited while connected. Reconnect before editing them.');
+      return false;
     }
-    if (pendingGeometryRef.current) return;
-    if (Object.entries(change.patch).every(([field, value]) =>
-      current[field as keyof GeometryChange['patch']] === value)) return;
+    if (pendingGeometryRef.current) return false;
+    const normalize = (value: unknown) => value ?? null;
+    const unchanged = Object.entries(patch).every(([field, value]) =>
+      normalize(current[field as keyof BoardObject]) === normalize(value));
+    if (unchanged) return false;
+    const change = { id, patch };
     pendingGeometryRef.current = change;
     setPendingGeometry(change);
     setError('');
     try {
-      const response = await fetch(`/api/boards/${session.board}/objects/${change.id}`, {
+      const before = Object.fromEntries(Object.keys(patch).map((field) =>
+        [field, normalize(current[field as keyof BoardObject])])) as ObjectPatch;
+      const response = await fetch(`/api/boards/${session.board}/objects/${id}`, {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
-        body: JSON.stringify(change.patch),
+        headers: {
+          'content-type': 'application/json',
+          'x-mirro-identity': session.userId,
+          ...(expected ? { 'x-mirro-expected': JSON.stringify(expected) } : {}),
+        },
+        body: JSON.stringify(patch),
       });
+      if (response.status === 409) throw new Error('This object was changed by someone else, so the edit was not applied.');
       if (response.status === 413) throw new Error('The object update exceeds the 256 KiB server limit.');
       if (response.status === 507) throw new Error("The object update would exceed the board's 7 MiB limit.");
       if (!response.ok) throw new Error(`The object update was rejected (HTTP ${response.status}).`);
       const result: unknown = await response.json();
-      if (!result || typeof result !== 'object' || !('id' in result) || result.id !== change.id) {
+      if (!result || typeof result !== 'object' || !('id' in result) || result.id !== id) {
         throw new Error('Invalid object update acknowledgement');
+      }
+      if (record) {
+        setUndoStack((stack) => [...stack.slice(-49), { id, before, after: patch }]);
+        setRedoStack([]);
       }
       if (pendingGeometryRef.current === change) {
         pendingGeometryRef.current = null;
         setPendingGeometry(null);
       }
+      return true;
     } catch (cause) {
-      console.error('Unable to save object geometry', cause);
+      console.error('Unable to save object edit', cause);
       if (pendingGeometryRef.current === change) {
         pendingGeometryRef.current = null;
         setPendingGeometry(null);
       }
       setError(cause instanceof Error && (
-        cause.message.startsWith('The object update')
+        cause.message.startsWith('The object update') || cause.message.startsWith('This object')
       ) ? cause.message : 'Could not confirm the object change. It may have been applied; the authoritative board remains visible. Reconnect before checking or retrying.');
+      return false;
     }
   }
+
+  async function commitGeometry(change: GeometryChange) {
+    setInteracting(false);
+    await commitObjectPatch(change.id, change.patch);
+  }
+
+  async function undo() {
+    const entry = undoStack.at(-1);
+    if (!entry || !await commitObjectPatch(entry.id, entry.before, entry.after, false)) return;
+    setUndoStack((stack) => stack.slice(0, -1));
+    setRedoStack((stack) => [...stack, entry]);
+  }
+
+  async function redo() {
+    const entry = redoStack.at(-1);
+    if (!entry || !await commitObjectPatch(entry.id, entry.after, entry.before, false)) return;
+    setRedoStack((stack) => stack.slice(0, -1));
+    setUndoStack((stack) => [...stack, entry]);
+  }
+
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      const target = event.target;
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable)) return;
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
+      event.preventDefault();
+      if (event.shiftKey) void redo();
+      else void undo();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  });
 
   function closeBoard() {
     const warnings = [
@@ -656,6 +725,9 @@ export function App() {
     setError('');
     setViewport({ x: 0, y: 0, scale: 1 });
     setSelectedId(null);
+    setSelectedText('');
+    setUndoStack([]);
+    setRedoStack([]);
     setInteracting(false);
     pendingGeometryRef.current = null;
     setPendingGeometry(null);
@@ -825,7 +897,7 @@ export function App() {
               </form>
             )}
             {canEditObjects && status === 'Offline' && (
-              <p className="edit-warning">Existing objects can only be moved or resized while connected.</p>
+              <p className="edit-warning">Existing objects can only be edited while connected.</p>
             )}
             <h2>Board objects <span>{visibleObjects.length}</span></h2>
             <ul className="object-list">
@@ -841,14 +913,70 @@ export function App() {
               ))}
             </ul>
             {selectedObject && selectedGeometry && (
-              <p className="selection" role="status">
-                <span>Selected: {selectedObject.text || `Untitled ${selectedObject.type}`}</span>
-                <output aria-label="Selected object geometry">
-                  x {Math.round(selectedGeometry.x)}, y {Math.round(selectedGeometry.y)}, {Math.round(selectedGeometry.w)} × {Math.round(selectedGeometry.h)}
-                </output>
-                {!canEditObjects && <small>Read only</small>}
-                {pendingGeometry && <small>Saving object change…</small>}
-              </p>
+              <section className="selection" aria-label="Selected object">
+                <p role="status">
+                  <span>Selected: {selectedObject.text || `Untitled ${selectedObject.type}`}</span>
+                  <output aria-label="Selected object geometry">
+                    x {Math.round(selectedGeometry.x)}, y {Math.round(selectedGeometry.y)}, {Math.round(selectedGeometry.w)} × {Math.round(selectedGeometry.h)}
+                  </output>
+                  {!canEditObjects && <small>Read only</small>}
+                  {pendingGeometry && <small>Saving object change…</small>}
+                </p>
+                {canEditObjects && savedIds.has(selectedObject.id) && (
+                  <form className="form" onSubmit={(event) => {
+                    event.preventDefault();
+                    void commitObjectPatch(selectedObject.id, { text: selectedText });
+                  }}>
+                    <label>Selected object text
+                      <input value={selectedText} onChange={(event) => setSelectedText(event.target.value)} />
+                    </label>
+                    <button type="submit" disabled={!!pendingGeometry || status !== 'Connected'}>Save text</button>
+                    <label>Parent frame
+                      <select value={selectedObject.frameId ?? ''}
+                        disabled={!!pendingGeometry || status !== 'Connected'}
+                        onChange={(event) => void commitObjectPatch(selectedObject.id, {
+                          frameId: event.target.value || null,
+                        })}>
+                        <option value="">None</option>
+                        {objects.filter((object) => object.type === 'frame' && object.id !== selectedObject.id)
+                          .map((frame) => <option key={frame.id} value={frame.id}>
+                            {frame.text || `Untitled frame ${frame.id.slice(0, 4)}`}
+                          </option>)}
+                      </select>
+                    </label>
+                    {selectedObject.type === 'connector' && (
+                      <>
+                        <label>Connector start
+                          <select value={selectedObject.startId ?? ''}
+                            disabled={!!pendingGeometry || status !== 'Connected'}
+                            onChange={(event) => void commitObjectPatch(selectedObject.id, {
+                              startId: event.target.value || null,
+                            })}>
+                            <option value="">Detached</option>
+                            {objects.filter((object) => object.id !== selectedObject.id)
+                              .map((object) => <option key={object.id} value={object.id}>
+                                {object.text || `Untitled ${object.type}`}
+                              </option>)}
+                          </select>
+                        </label>
+                        <label>Connector end
+                          <select value={selectedObject.endId ?? ''}
+                            disabled={!!pendingGeometry || status !== 'Connected'}
+                            onChange={(event) => void commitObjectPatch(selectedObject.id, {
+                              endId: event.target.value || null,
+                            })}>
+                            <option value="">Detached</option>
+                            {objects.filter((object) => object.id !== selectedObject.id)
+                              .map((object) => <option key={object.id} value={object.id}>
+                                {object.text || `Untitled ${object.type}`}
+                              </option>)}
+                          </select>
+                        </label>
+                      </>
+                    )}
+                  </form>
+                )}
+              </section>
             )}
             <AiPanel
               key={`${session.board}:${session.userId}`}
@@ -900,6 +1028,10 @@ export function App() {
           <div><strong>{session ? 'Your shared canvas' : 'A little space for big ideas'}</strong><small>{session ? 'Updates appear live' : 'Connect an evaluation board to begin'}</small></div>
           {session ? (
             <div className="viewport-controls">
+              <button type="button" aria-label="Undo" onClick={() => void undo()}
+                disabled={!canEditObjects || !undoStack.length || !!pendingGeometry}>↶</button>
+              <button type="button" aria-label="Redo" onClick={() => void redo()}
+                disabled={!canEditObjects || !redoStack.length || !!pendingGeometry}>↷</button>
               <button type="button" aria-label="Zoom out" onClick={() => zoom(0.8, { x: width / 2, y: height / 2 })}>-</button>
               <output aria-label="Zoom level">{Math.round(viewport.scale * 100)}%</output>
               <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25, { x: width / 2, y: height / 2 })}>+</button>
@@ -948,6 +1080,7 @@ export function App() {
                   <BoardShape
                     key={object.id}
                     object={object}
+                    objects={visibleObjects}
                     geometry={{ ...object, ...(pendingGeometry?.id === object.id ? pendingGeometry.patch : {}) }}
                     selected={selectedId === object.id}
                     editable={!!canEditObjects && confirmed && status === 'Connected' && !pendingGeometry}
