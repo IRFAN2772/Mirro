@@ -1110,6 +1110,43 @@ test('disjoint text edits from two browser editors merge', async ({ browser, req
   await editor.close();
 });
 
+test('a delayed text acknowledgement cannot replace another selection draft', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const endpoint = `/api/boards/${session.board_id}/objects`;
+  for (const text of ['First draft', 'Second draft']) {
+    const created = await request.post(endpoint, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+      data: { type: 'text', x: 80, y: 80, w: 240, h: 120, text },
+    });
+    expect(created.ok()).toBe(true);
+  }
+  const page = await browser.newPage();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`**${endpoint}/*`, async (route) => {
+    if (route.request().method() === 'PATCH') {
+      await gate;
+    }
+    await route.continue();
+  });
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Select First draft' }).click();
+  await page.getByLabel('Selected object text').fill('First changed');
+  await page.getByRole('button', { name: 'Save text' }).click();
+  await page.getByRole('button', { name: 'Select Second draft' }).click();
+  await page.getByLabel('Selected object text').fill('Second unsaved');
+  release();
+  await expect(page.getByLabel('Selected object text')).toHaveValue('Second unsaved');
+  await expect(page.getByRole('button', { name: 'Select First changed' })).toBeVisible();
+  await page.close();
+});
+
 test('connectors attach and moving a frame moves its grouped contents', async ({ browser, request }) => {
   test.slow();
   const response = await request.post('/api/eval/session');
