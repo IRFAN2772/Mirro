@@ -27,6 +27,16 @@ function isRole(value: unknown): value is Role {
   return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
 }
 
+function memberSuffix(id: string, members: BoardMember[]): string {
+  for (let length = 8; length < id.length; length++) {
+    const suffix = id.slice(-length);
+    if (members.filter((member) => member.id.slice(-length) === suffix).length === 1) {
+      return suffix;
+    }
+  }
+  return id;
+}
+
 async function fetchComments(
   session: Session, objectId: string, signal?: AbortSignal,
 ): Promise<BoardComment[]> {
@@ -239,7 +249,8 @@ export function App() {
       const value: unknown = JSON.parse(saved);
       if (!value || typeof value !== 'object' ||
         !('board' in value) || typeof value.board !== 'string' || !/^[a-f0-9]{64}$/.test(value.board) ||
-        !('userId' in value) || typeof value.userId !== 'string' || !/^token:[a-f0-9]{64}$/.test(value.userId) ||
+        !('userId' in value) || typeof value.userId !== 'string' ||
+        (!/^token:[a-f0-9]{64}$/.test(value.userId) && !/^user:[a-f0-9-]{36}$/.test(value.userId)) ||
         !('role' in value) || !isRole(value.role)) {
         throw new Error('Invalid saved session');
       }
@@ -1105,7 +1116,7 @@ export function App() {
                           title={member.id}
                           onClick={() => setCommentText((current) =>
                             `${current}${current && !current.endsWith(' ') ? ' ' : ''}@${member.id} `)}
-                        >Mention {member.role}</button>
+                        >Mention {member.role} · {memberSuffix(member.id, members)}</button>
                       ))}
                     </div>
                     <label>

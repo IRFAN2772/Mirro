@@ -196,6 +196,39 @@ it('creates one notification for a successful distinct mention and none for self
   expect(unknown.status).toBe(400);
 });
 
+it('mentions and notifies a normal authenticated user member', async () => {
+  const session = await createSession();
+  const objectId = await createObject(session);
+  const userId = crypto.randomUUID();
+  const userIdentity = `user:${userId}`;
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await runInDurableObject(board, (_instance, state) =>
+    state.storage.put(userIdentity, 'commenter'));
+
+  const memberResponse = await board.fetch('https://board.internal/members', {
+    headers: { 'x-mirro-user-id': userId },
+  });
+  expect(memberResponse.status).toBe(200);
+  const { members } = await memberResponse.json<{ members: BoardMember[] }>();
+  expect(members).toContainEqual({ id: userIdentity, role: 'commenter' });
+
+  const created = await exports.default.fetch(commentEndpoint(session, objectId), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ text: `Please review @${userIdentity}` }),
+  });
+  expect(created.status).toBe(201);
+  const comment = await created.json<BoardComment>();
+  const inbox = await board.fetch('https://board.internal/notifications', {
+    headers: { 'x-mirro-user-id': userId },
+  });
+  const { notifications } = await inbox.json<{ notifications: BoardNotification[] }>();
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0]).toMatchObject({
+    recipient_id: userIdentity, object_id: objectId, comment_id: comment.id,
+  });
+});
+
 it('lets a recipient mark a notification read and keeps read state across wake-up', async () => {
   const session = await createSession();
   const objectId = await createObject(session);

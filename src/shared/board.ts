@@ -47,13 +47,16 @@ export type BoardNotification = {
 };
 
 export function mentionIds(text: string): string[] {
-  return [...new Set(Array.from(text.matchAll(/@token:([a-f0-9]{64})\b/g), (match) =>
-    `token:${match[1]}`))];
+  return [...new Set(Array.from(
+    text.matchAll(/@(token:[a-f0-9]{64}|user:[a-f0-9-]{36})\b/gi),
+    (match) => match[1].toLowerCase(),
+  ))];
 }
 
 export function isBoardMember(value: unknown): value is BoardMember {
   return !!value && typeof value === 'object' &&
     'id' in value && typeof value.id === 'string' &&
+    (/^token:[a-f0-9]{64}$/.test(value.id) || /^user:[a-f0-9-]{36}$/.test(value.id)) &&
     'role' in value && (value.role === 'owner' || value.role === 'editor' ||
       value.role === 'commenter' || value.role === 'viewer');
 }

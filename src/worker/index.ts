@@ -102,6 +102,10 @@ async function tokenKey(token: string): Promise<string> {
   return `token:${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
+function principalKey(userId: string): string {
+  return `user:${userId.toLowerCase()}`;
+}
+
 function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   const object = new Y.Map<unknown>();
   doc.getMap<Y.Map<unknown>>('objects').set(id, object);
@@ -298,7 +302,12 @@ export class Board extends DurableObject<Env> {
 
     const authorization = request.headers.get('authorization');
     const match = authorization?.match(/^Bearer (.+)$/i);
-    const identity = match && await tokenKey(match[1]);
+    const internalUser = request.headers.get('x-mirro-user-id');
+    const identity = match
+      ? await tokenKey(match[1])
+      : internalUser && /^[a-f0-9-]{36}$/i.test(internalUser)
+        ? principalKey(internalUser)
+        : null;
     const role = identity && await this.ctx.storage.get<Role>(identity);
     if (!identity || !role) return new Response('Unauthorized', { status: 401 });
     const expectedIdentity = request.headers.get('x-mirro-identity');
@@ -982,22 +991,23 @@ export class Board extends DurableObject<Env> {
 
   private async listMembers(): Promise<BoardMember[]> {
     const members: BoardMember[] = [];
-    let startAfter: string | undefined;
-    while (true) {
-      const batch = await this.ctx.storage.list<Role>({
-        prefix: 'token:', limit: 1000, ...(startAfter ? { startAfter } : {}),
-      });
-      for (const [id, role] of batch) {
-        if (role !== 'owner' && role !== 'editor' && role !== 'commenter' && role !== 'viewer') {
-          throw new Error('Invalid stored board role');
+    for (const prefix of ['token:', 'user:']) {
+      let startAfter: string | undefined;
+      while (true) {
+        const batch = await this.ctx.storage.list<Role>({
+          prefix, limit: 1000, ...(startAfter ? { startAfter } : {}),
+        });
+        for (const [id, role] of batch) {
+          if (role !== 'owner' && role !== 'editor' && role !== 'commenter' && role !== 'viewer') {
+            throw new Error('Invalid stored board role');
+          }
+          members.push({ id, role });
         }
-        members.push({ id, role });
+        if (batch.size < 1000) break;
+        startAfter = Array.from(batch.keys()).at(-1);
       }
-      if (batch.size < 1000) {
-        return members.sort((a, b) => a.role.localeCompare(b.role) || a.id.localeCompare(b.id));
-      }
-      startAfter = Array.from(batch.keys()).at(-1);
     }
+    return members.sort((a, b) => a.role.localeCompare(b.role) || a.id.localeCompare(b.id));
   }
 
   private async listVersions(limit = Infinity): Promise<Omit<Version, 'state'>[]> {
@@ -1402,6 +1412,7 @@ export default {
       const id = boardId(env.BOARDS, match[1]);
       if (!id) return new Response('Not found', { status: 404 });
       const forwarded = new Request(`https://board.internal/${match[2]}`, request);
+      forwarded.headers.delete('x-mirro-user-id');
       if (!forwarded.headers.has('authorization')) {
         const cookie = request.headers.get('cookie')?.split(';')
           .map((part) => part.trim())
