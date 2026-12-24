@@ -9,6 +9,7 @@ import { SharePanel } from './SharePanel';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingObject } from './pending';
 import type { Role } from '../shared/identity';
+import { objectsInViewport } from './viewport';
 
 type Session = { board: string; role: Role; userId: string };
 type Cursor = { name: Role; x: number; y: number };
@@ -960,6 +961,7 @@ export function App() {
   const canEditObjects = session?.role === 'owner' || session?.role === 'editor';
   const width = Math.max(size.width - 320, 320);
   const height = Math.max(size.height - 76, 320);
+  const canvasObjects = objectsInViewport(visibleObjects, viewport, width, height);
   function zoom(factor: number, point: { x: number; y: number }) {
     setViewport((current) => {
       const scale = Math.max(0.1, Math.min(8, current.scale * factor));
@@ -1216,7 +1218,7 @@ export function App() {
             }}
           >
             <Layer>
-              {visibleObjects.map((object) => {
+              {canvasObjects.map((object) => {
                 const confirmed = savedIds.has(object.id);
                 return (
                   <BoardShape

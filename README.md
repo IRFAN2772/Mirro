@@ -153,3 +153,8 @@ In a separate local Node-only Yjs simulation of 2,000 edits, encoding the full
 state on every edit took 46.42-46.50 seconds versus 37.22-37.53 seconds
 without that check. This excludes storage and network costs and does not
 establish Cloudflare CPU usage.
+The canvas now filters its Konva candidates to the current viewport. In a local
+2,000-object, 1,200-by-800 viewport measurement, 63 candidates reached canvas
+rendering instead of 2,000 (a 96.85% reduction); filtering averaged 0.32 ms per
+pass. The object list remains complete. This is not an end-to-end two-second
+measurement.
