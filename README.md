@@ -145,6 +145,8 @@ prepared for an offline reload. Browser storage eviction or a failed cache
 update can still prevent an offline reload. New objects and existing-object
 move/resize changes are stored locally, scoped to the board and evaluation
 identity, and retried idempotently after reconnect.
+If access changes or is denied, unsent changes remain on the device and retry
+when the correct identity or access is restored.
 A change stays pending until the server acknowledges it and the board shows it.
 If a restore removed an offline edit's target, the edit is not applied and the
 deleted content is not revived: the local intent remains on the device with an

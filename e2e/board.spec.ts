@@ -160,7 +160,7 @@ test('pending changes stay isolated when the signed-in identity changes', async 
   await editor.getByRole('button', { name: 'Add sticky' }).click();
   await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
   await context.setOffline(false);
-  await expect(editor.getByRole('alert')).toContainText('Unable to sync pending changes');
+  await expect(editor.getByRole('alert')).toContainText('access changed or was denied');
   await expect(viewer.getByText('Only the editor can sync this', { exact: true })).toHaveCount(0);
 
   const restore = await context.request.post('http://127.0.0.1:8787/api/eval/bootstrap', {
@@ -170,6 +170,7 @@ test('pending changes stay isolated when the signed-in identity changes', async 
   expect(restore.ok()).toBe(true);
   await expect(viewer.getByText('Only the editor can sync this', { exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await expect(editor.getByRole('alert')).toHaveCount(0);
   await context.close();
 });
 
@@ -451,6 +452,9 @@ test('closing a board warns before discarding unsaved input', async ({ browser, 
   const page = await browser.newPage();
   await openEvaluationAccess(page);
   async function open() {
+    if (!await page.getByLabel('Board ID').isVisible()) {
+      await page.getByText('Evaluation access', { exact: true }).click();
+    }
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(session.editor_token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -474,6 +478,9 @@ test('closing a board preserves pending edits for the same identity only', async
   const page = await browser.newPage();
   await openEvaluationAccess(page);
   async function open(token: string) {
+    if (!await page.getByLabel('Board ID').isVisible()) {
+      await page.getByText('Evaluation access', { exact: true }).click();
+    }
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -1032,9 +1039,9 @@ test('a concurrent resize releases a durably acknowledged move', async ({ browse
   await page.mouse.move(bounds.x + 200, bounds.y + 170, { steps: 5 });
   await page.mouse.up();
   await commitGate;
-  await expect(page.getByText('Saving object change…', { exact: true })).toBeVisible();
+  await expect(page.getByText('1 change saved locally', { exact: true })).toBeVisible();
   releaseResponse();
-  await expect(page.getByText('Saving object change…', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Close board' })).toBeEnabled();
 
   const list = await request.get(`/api/boards/${session.board_id}/objects`, {
@@ -1046,16 +1053,16 @@ test('a concurrent resize releases a durably acknowledged move', async ({ browse
     data: { w: 260, h: 170 },
   });
   expect(resize.ok()).toBe(true);
-  await expect(page.getByText('Saving object change…', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Close board' })).toBeEnabled();
   const final = await request.get(`/api/boards/${session.board_id}/objects`, {
     headers: { authorization: `Bearer ${session.editor_token}` },
   });
-  expect(await final.json()).toMatchObject({ objects: [{ x: expect.any(Number), y: expect.any(Number), w: 260, h: 170 }] });
+  expect(await final.json()).toMatchObject({ objects: [{ x: 130, y: 110, w: 260, h: 170 }] });
   await page.close();
 });
 
-test('an uncertain move acknowledgement restores authoritative editing and warns', async ({ browser, request }) => {
+test('an uncertain move acknowledgement stays pending and retries safely', async ({ browser, request }) => {
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const create = await request.post(`/api/boards/${session.board_id}/objects`, {
@@ -1077,9 +1084,15 @@ test('an uncertain move acknowledgement restores authoritative editing and warns
   await page.mouse.down();
   await page.mouse.move(bounds.x + 190, bounds.y + 170, { steps: 5 });
   await page.mouse.up();
-  await expect(page.getByRole('alert')).toContainText('It may have been applied');
-  await expect(page.getByText('Saving object change…', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Unable to sync pending changes');
+  await expect(page.getByText('1 change saved locally', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Close board' })).toBeEnabled();
+  await page.unroute(`**/api/boards/${session.board_id}/objects/*`);
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible({ timeout: 15_000 });
+  const final = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await final.json()).toMatchObject({ objects: [{ x: 120, y: 110 }] });
   await page.close();
 });
 

@@ -16,14 +16,19 @@ const completeJob = (id: string) => ({
   updated_at: 1,
 });
 
+async function openAiControls(page: Page) {
+  const openAi = page.getByRole('button', { name: 'Open AI controls' });
+  if (await openAi.isVisible()) await openAi.click();
+}
+
 async function openBoard(page: Page, session: EvalSession, token = session.owner_token) {
   await page.goto('/');
+  await page.getByText('Evaluation access', { exact: true }).click();
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(token);
   await page.getByRole('button', { name: 'Open board' }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-  const openAi = page.getByRole('button', { name: 'Open AI controls' });
-  if (await openAi.isVisible()) await openAi.click();
+  await openAiControls(page);
 }
 
 test('AI content is sent only after explicit consent', async ({ page, request }) => {
@@ -92,6 +97,7 @@ test('ambiguous submission survives reload and retries with the same key and bod
 
   await page.reload();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await openAiControls(page);
   await expect(page.getByLabel('Summary request')).toHaveValue('Keep my prompt after the network fails');
   await expect(page.getByText(/submission is uncertain/)).toBeVisible();
   await expect(page.getByRole('checkbox', { name: /I consent to send the prompt and current board content/ }))
@@ -145,6 +151,7 @@ test('cluster recovery preserves selected IDs while board objects arrive later',
   await expect(page.getByText(`Unavailable selected note (${object.id})`)).toBeVisible();
   await page.reload();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await openAiControls(page);
   await expect(page.getByText(/original IDs remain in the saved request/)).toBeVisible();
   await expect(page.getByText(`Unavailable selected note (${object.id})`)).toBeVisible();
   const restore = await request.post(`/api/boards/${session.board_id}/versions/${full.id}/restore`, { headers });

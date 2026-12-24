@@ -29,6 +29,7 @@ type UndoEntry = { id: string; before: ObjectPatch; after: ObjectPatch };
 
 const oversizedPendingError = 'A saved change exceeds the server size limit. It remains on this device and was not applied.';
 const capacityPendingError = "A saved change would exceed the board's 7 MiB limit. It remains on this device and was not applied.";
+const accessPendingError = 'Unable to sync pending changes because access changed or was denied. They remain saved locally; retrying.';
 
 function isRole(value: unknown): value is Role {
   return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
@@ -558,6 +559,8 @@ export function App() {
     try {
       confirmed.forEach((item) => removePending(session, item.id));
       setPending(readPending(session));
+      setError((message) => message.startsWith('Unable to sync pending changes.') ||
+        message === accessPendingError ? '' : message);
     } catch (cause) {
       console.error('Unable to clear acknowledged changes', cause);
       setLocalReady(false);
@@ -602,7 +605,13 @@ export function App() {
           setPending((current) => [...current]);
           return;
         }
-        if (response.status === 401 || response.status === 403 || response.status === 404 || response.status === 409) {
+        if (response.status === 401 || response.status === 403) {
+          if (!active) return;
+          setError(accessPendingError);
+          retry = window.setTimeout(send, 5000);
+          return;
+        }
+        if (response.status === 404 || response.status === 409) {
           if (!active) return;
           const conflict = response.status === 409
             ? await response.clone().json().catch(() => null) as { code?: unknown } | null
