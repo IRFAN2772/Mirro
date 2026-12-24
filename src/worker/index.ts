@@ -893,7 +893,7 @@ export class Board extends DurableObject<Env> {
       };
       await this.ctx.storage.put(`invitation:${id}`, invitation);
       return Response.json({
-        token: [this.ctx.id.toString(), secret].join('.'),
+        token: `${this.ctx.id.toString()}.${secret}`,
         id, role: body.role, expires_at: invitation.expires_at,
       }, { status: 201 });
     }
