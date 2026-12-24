@@ -136,6 +136,44 @@ function hasValidReferences(doc: Y.Doc): boolean {
   return true;
 }
 
+type TextChange = { start: number; end: number; insert: string };
+
+function textChange(base: string, next: string): TextChange {
+  let start = 0;
+  while (start < base.length && start < next.length && base[start] === next[start]) start++;
+  let end = base.length;
+  let nextEnd = next.length;
+  while (end > start && nextEnd > start && base[end - 1] === next[nextEnd - 1]) {
+    end--;
+    nextEnd--;
+  }
+  return { start, end, insert: next.slice(start, nextEnd) };
+}
+
+function changesConflict(left: TextChange, right: TextChange): boolean {
+  if (left.start === left.end && right.start === right.end) return left.start === right.start;
+  if (left.start === left.end) return left.start >= right.start && left.start <= right.end;
+  if (right.start === right.end) return right.start >= left.start && right.start <= left.end;
+  return left.start < right.end && right.start < left.end;
+}
+
+function mergeTextEdit(base: string, current: string, requested: string): string | null {
+  if (current === requested) return current;
+  const currentChange = textChange(base, current);
+  const requestedChange = textChange(base, requested);
+  if (currentChange.start === currentChange.end && currentChange.insert === '') return requested;
+  if (requestedChange.start === requestedChange.end && requestedChange.insert === '') return current;
+  if (changesConflict(currentChange, requestedChange)) return null;
+  const changes = [currentChange, requestedChange].sort((a, b) => a.start - b.start);
+  let index = 0;
+  let result = '';
+  for (const change of changes) {
+    result += base.slice(index, change.start) + change.insert;
+    index = change.end;
+  }
+  return result + base.slice(index);
+}
+
 class InvalidRevisionMetadata extends Error {}
 
 function objectRevision(object: Y.Map<unknown>, field: AiField): number {
@@ -984,11 +1022,19 @@ export class Board extends DurableObject<Env> {
     const current = patch ? readObjects(this.doc).find((object) => object.id === id) : undefined;
     if (patch && !current) return new Response('Not found', { status: 404 });
     let fields: string[] = [];
+    let textBase: string | undefined;
     if (patch) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return new Response('Invalid object', { status: 400 });
       }
-      fields = Object.keys(input);
+      const patchInput = input as Record<string, unknown>;
+      if ('text_base' in patchInput) {
+        if (typeof patchInput.text_base !== 'string' || typeof patchInput.text !== 'string') {
+          return new Response('Invalid text edit base', { status: 400 });
+        }
+        textBase = patchInput.text_base;
+      }
+      fields = Object.keys(patchInput).filter((key) => key !== 'text_base');
       if (!fields.length || fields.some((key) =>
         !['type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId'].includes(key))) {
         return new Response('Invalid object', { status: 400 });
@@ -1002,11 +1048,20 @@ export class Board extends DurableObject<Env> {
           return wanted !== (actual ?? null);
         })) return new Response('Object changed after the operation', { status: 409 });
       }
-      const merged: Record<string, unknown> = { ...current, ...(input as Record<string, unknown>) };
+      const merged: Record<string, unknown> = { ...current, ...patchInput };
+      delete merged.text_base;
       for (const field of ['startId', 'endId', 'frameId'] as const) {
         if (merged[field] === null) delete merged[field];
       }
+      if (textBase !== undefined) {
+        const mergedText = mergeTextEdit(textBase, current!.text, merged.text as string);
+        if (mergedText === null) return new Response('Conflicting text edit', { status: 409 });
+        merged.text = mergedText;
+      }
       input = merged;
+    }
+    if (!patch && input && typeof input === 'object' && 'text_base' in input) {
+      return new Response('Text edit base is only valid on PATCH', { status: 400 });
     }
     if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
     let intent: CreateIntent | undefined;
@@ -1071,9 +1126,11 @@ export class Board extends DurableObject<Env> {
       if (fields.includes('text')) {
         const text = object.get('text');
         if (!(text instanceof Y.Text)) throw new Error('Invalid stored board text');
-        if (text.toString() !== input.text) {
-          text.delete(0, text.length);
-          text.insert(0, input.text);
+        const stored = text.toString();
+        if (stored !== input.text) {
+          const change = textChange(stored, input.text);
+          text.delete(change.start, change.end - change.start);
+          if (change.insert) text.insert(change.start, change.insert);
           markObjectChanged(object, 'text');
         }
       }

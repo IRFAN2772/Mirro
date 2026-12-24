@@ -1075,6 +1075,39 @@ test('an editor can edit text and undo and redo the edit', async ({ browser, req
   await page.close();
 });
 
+test('disjoint text edits from two browser editors merge', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const created = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    data: { type: 'text', x: 80, y: 80, w: 240, h: 120, text: 'hello world' },
+  });
+  expect(created.ok()).toBe(true);
+  const owner = await browser.newPage();
+  const editor = await browser.newPage();
+  for (const [page, token] of [
+    [owner, session.owner_token], [editor, session.editor_token],
+  ] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select hello world' }).click();
+  }
+  await owner.getByLabel('Selected object text').fill('hello brave world');
+  await editor.getByLabel('Selected object text').fill('hello world!');
+  await Promise.all([
+    owner.getByRole('button', { name: 'Save text' }).click(),
+    editor.getByRole('button', { name: 'Save text' }).click(),
+  ]);
+  await expect(owner.getByRole('button', { name: 'Select hello brave world!' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Select hello brave world!' })).toBeVisible();
+  await owner.close();
+  await editor.close();
+});
+
 test('connectors attach and moving a frame moves its grouped contents', async ({ browser, request }) => {
   test.slow();
   const response = await request.post('/api/eval/session');

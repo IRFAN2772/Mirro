@@ -194,10 +194,19 @@ export function App() {
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
   const pendingGeometryRef = useRef<GeometryChange | null>(null);
+  const textEditingId = useRef<string | null>(null);
+  const textDirty = useRef(false);
+  const textBase = useRef('');
 
   useEffect(() => {
     const selected = objects.find((object) => object.id === selectedId);
-    setSelectedText(selected?.text ?? '');
+    if (textEditingId.current !== selectedId) {
+      textEditingId.current = selectedId;
+      textDirty.current = false;
+      setSelectedText(selected?.text ?? '');
+    } else if (!textDirty.current) {
+      setSelectedText(selected?.text ?? '');
+    }
   }, [objects, selectedId]);
 
   useEffect(() => {
@@ -602,7 +611,9 @@ export function App() {
     }
   }
 
-  async function commitObjectPatch(id: string, patch: ObjectPatch, expected?: ObjectPatch, record = true) {
+  async function commitObjectPatch(
+    id: string, patch: ObjectPatch, expected?: ObjectPatch, record = true, editBase?: string,
+  ) {
     const current = objects.find((object) => object.id === id);
     if (!current) return false;
     if (!session || session.role === 'commenter' || session.role === 'viewer') return false;
@@ -629,9 +640,16 @@ export function App() {
           'x-mirro-identity': session.userId,
           ...(expected ? { 'x-mirro-expected': JSON.stringify(expected) } : {}),
         },
-        body: JSON.stringify(patch),
+        body: JSON.stringify({
+          ...patch,
+          ...(typeof patch.text === 'string' ? { text_base: editBase ?? current.text } : {}),
+        }),
       });
-      if (response.status === 409) throw new Error('This object was changed by someone else, so the edit was not applied.');
+      if (response.status === 409) {
+        throw new Error(await response.text() === 'Conflicting text edit'
+          ? 'This text edit overlaps another editor’s change and was not applied.'
+          : 'This object was changed by someone else, so the edit was not applied.');
+      }
       if (response.status === 413) throw new Error('The object update exceeds the 256 KiB server limit.');
       if (response.status === 507) throw new Error("The object update would exceed the board's 7 MiB limit.");
       if (!response.ok) throw new Error(`The object update was rejected (HTTP ${response.status}).`);
@@ -640,6 +658,7 @@ export function App() {
         throw new Error('Invalid object update acknowledgement');
       }
       if (record) {
+        if (typeof patch.text === 'string') textDirty.current = false;
         setUndoStack((stack) => [...stack.slice(-49), { id, before, after: patch }]);
         setRedoStack([]);
       }
@@ -655,7 +674,8 @@ export function App() {
         setPendingGeometry(null);
       }
       setError(cause instanceof Error && (
-        cause.message.startsWith('The object update') || cause.message.startsWith('This object')
+        cause.message.startsWith('The object update') ||
+        cause.message.startsWith('This object') || cause.message.startsWith('This text')
       ) ? cause.message : 'Could not confirm the object change. It may have been applied; the authoritative board remains visible. Reconnect before checking or retrying.');
       return false;
     }
@@ -925,10 +945,14 @@ export function App() {
                 {canEditObjects && savedIds.has(selectedObject.id) && (
                   <form className="form" onSubmit={(event) => {
                     event.preventDefault();
-                    void commitObjectPatch(selectedObject.id, { text: selectedText });
+                    void commitObjectPatch(selectedObject.id, { text: selectedText }, undefined, true, textBase.current);
                   }}>
                     <label>Selected object text
-                      <input value={selectedText} onChange={(event) => setSelectedText(event.target.value)} />
+                      <input value={selectedText} onChange={(event) => {
+                        if (!textDirty.current) textBase.current = selectedObject.text;
+                        textDirty.current = true;
+                        setSelectedText(event.target.value);
+                      }} />
                     </label>
                     <button type="submit" disabled={!!pendingGeometry || status !== 'Connected'}>Save text</button>
                     <label>Parent frame
