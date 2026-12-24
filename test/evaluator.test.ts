@@ -1,8 +1,16 @@
 import { env, exports } from 'cloudflare:workers';
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
-import { expect, it } from 'vitest';
+import { beforeEach, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import worker from '../src/worker';
+
+beforeEach(async () => {
+  const quota = env.BOARDS.get(
+    env.BOARDS.idFromName('mirro:evaluation-session-quota'),
+  );
+  await runInDurableObject(quota, (_instance, state) =>
+    state.storage.delete('reservation-count'));
+});
 
 async function failNextCompaction(board: DurableObjectStub) {
   await runInDurableObject(board, (_instance, state) => {
@@ -685,16 +693,213 @@ it('limits session creation separately for each visitor', async () => {
   expect((await create()).status).toBe(429);
 });
 
-it('allows 60 sessions per visitor per minute in the local Worker', async () => {
+it('caps new evaluator sessions globally across clients and Durable Object eviction', async () => {
+  const legacyId = env.BOARDS.newUniqueId();
+  const legacyResponse = await env.BOARDS.get(legacyId).fetch(
+    'https://board.internal/session',
+    { method: 'POST' },
+  );
+  const legacy = {
+    board_id: legacyId.toString(),
+    ...await legacyResponse.json<{ viewer_token: string }>(),
+  };
+  const quota = env.BOARDS.get(
+    env.BOARDS.idFromName('mirro:evaluation-session-quota'),
+  );
+
+  const responses = await Promise.all(Array.from({ length: 50 }, (_, index) =>
+    exports.default.fetch('http://mirro.test/api/eval/session', {
+      method: 'POST',
+      headers: { 'cf-connecting-ip': `192.0.2.${index + 1}` },
+    })));
+  expect(responses.map((response) => response.status)).toEqual(Array(50).fill(200));
+  const firstNew = await responses[0].json<{ board_id: string; viewer_token: string }>();
+
+  const rejected = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.51' },
+  });
+  expect(rejected.status).toBe(507);
+  await evictDurableObject(quota);
+  const afterEviction = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.52' },
+  });
+  expect(afterEviction.status).toBe(507);
+
+  for (const session of [legacy, firstNew]) {
+    const board = await exports.default.fetch(
+      `http://mirro.test/api/boards/${session.board_id}/objects`,
+      { headers: { authorization: `Bearer ${session.viewer_token}` } },
+    );
+    expect(board.status).toBe(200);
+    expect(await board.json()).toEqual({ objects: [] });
+  }
+}, 60_000);
+
+it('keeps a lifetime slot consumed when board initialization fails', async () => {
+  const failedId = env.BOARDS.newUniqueId();
+  const realBoards = env.BOARDS;
+  let newBoards = 0;
+  const boards = new Proxy(realBoards, {
+    get(target, property, receiver) {
+      if (property === 'newUniqueId') {
+        return () => ++newBoards === 50 ? failedId : target.newUniqueId();
+      }
+      if (property === 'get') {
+        return (id: DurableObjectId) => {
+          const board = target.get(id);
+          if (id.toString() !== failedId.toString()) return board;
+          return new Proxy(board, {
+            get(stub, stubProperty, stubReceiver) {
+              if (stubProperty === 'fetch') {
+                return (input: RequestInfo | URL, init?: RequestInit) => {
+                  const request = new Request(input, init);
+                  if (request.url === 'https://board.internal/session') {
+                    return Promise.resolve(new Response('Initialization failed', { status: 500 }));
+                  }
+                  return stub.fetch(request);
+                };
+              }
+              const value = Reflect.get(stub, stubProperty, stubReceiver);
+              return typeof value === 'function' ? value.bind(stub) : value;
+            },
+          });
+        };
+      }
+      const value = Reflect.get(target, property, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  const testEnv = {
+    ...env,
+    BOARDS: boards,
+    EVAL_ENABLED: 'true',
+    EVAL_SESSION_RATE_LIMITER: { async limit() { return { success: true }; } },
+  };
+  const create = () => worker.fetch(
+    new Request('http://mirro.test/api/eval/session', { method: 'POST' }),
+    testEnv,
+  );
+
+  const admitted = await Promise.all(Array.from({ length: 49 }, create));
+  expect(admitted.every((response) => response.status === 200)).toBe(true);
+  const failed = await create();
+  expect(failed.status).toBe(500);
+  const exhausted = await create();
+  expect(exhausted.status).toBe(507);
+}, 60_000);
+
+it('fails closed when the evaluator lifetime limit is invalid', async () => {
+  const create = (limit: string) => worker.fetch(
+    new Request('http://mirro.test/api/eval/session', { method: 'POST' }),
+    {
+      ...env,
+      EVAL_ENABLED: 'true',
+      EVAL_SESSION_LIMIT: limit,
+      EVAL_SESSION_RATE_LIMITER: { async limit() { return { success: true }; } },
+    },
+  );
+  for (const limit of ['', '0', '-1', '1.5', '9007199254740992']) {
+    const response = await create(limit);
+    expect(response.status).toBe(503);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('retry-after')).toBe('60');
+  }
+});
+
+it('does not expose the quota reservation path through the public Worker', async () => {
+  const quota = env.BOARDS.get(
+    env.BOARDS.idFromName('mirro:evaluation-session-quota'),
+  );
+  const response = await exports.default.fetch(
+    'http://mirro.test/internal/evaluation-session-reserve',
+    { method: 'POST' },
+  );
+  expect(response.status).toBe(404);
+  await runInDurableObject(quota, async (_instance, state) => {
+    expect(await state.storage.get('reservation-count')).toBeUndefined();
+  });
+});
+
+it('preserves the per-visitor rate limit alongside the global lifetime cap', async () => {
   const remaining = 60_000 - (Date.now() % 60_000);
   if (remaining < 15_000) await new Promise((resolve) => setTimeout(resolve, remaining + 100));
   const responses = await Promise.all(Array.from({ length: 61 }, () =>
     exports.default.fetch('http://mirro.test/api/eval/session', {
       method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.60' },
     })));
-  expect(responses.filter((response) => response.status === 200)).toHaveLength(60);
+  expect(responses.filter((response) => response.status === 200)).toHaveLength(50);
+  expect(responses.filter((response) => response.status === 507)).toHaveLength(10);
   expect(responses.filter((response) => response.status === 429)).toHaveLength(1);
 }, 60_000);
+
+it('counts a lifetime reservation when its initialization outcome is uncertain', async () => {
+  const quota = env.BOARDS.get(
+    env.BOARDS.idFromName('mirro:evaluation-session-quota'),
+  );
+  const initial = await Promise.all(Array.from({ length: 49 }, (_, index) =>
+    exports.default.fetch('http://mirro.test/api/eval/session', {
+      method: 'POST',
+      headers: { 'cf-connecting-ip': `198.51.100.${index + 1}` },
+    })));
+  expect(initial.every((response) => response.status === 200)).toBe(true);
+
+  await runInDurableObject(quota, (_instance, state) => {
+    const storage = state.storage;
+    const put = storage.put;
+    const transaction = storage.transaction;
+    const restore = () => {
+      Object.defineProperty(storage, 'put', { configurable: true, value: put });
+      Object.defineProperty(storage, 'transaction', { configurable: true, value: transaction });
+    };
+    Object.defineProperty(storage, 'put', {
+      configurable: true,
+      async value(...args: unknown[]) {
+        restore();
+        await (put as (...values: unknown[]) => Promise<void>).apply(storage, args);
+        throw new Error('Injected quota response failure');
+      },
+    });
+    Object.defineProperty(storage, 'transaction', {
+      configurable: true,
+      async value(...args: unknown[]) {
+        restore();
+        await (transaction as (...values: unknown[]) => Promise<unknown>).apply(storage, args);
+        throw new Error('Injected quota response failure');
+      },
+    });
+  });
+  const uncertain = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST', headers: { 'cf-connecting-ip': '198.51.100.50' },
+  });
+  expect(uncertain.status).toBe(503);
+  const rejected = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST', headers: { 'cf-connecting-ip': '198.51.100.51' },
+  });
+  expect(rejected.status).toBe(507);
+}, 60_000);
+
+it('fails closed when the evaluator lifetime quota authority is corrupt', async () => {
+  const created = await exports.default.fetch(
+    'http://mirro.test/api/eval/session',
+    { method: 'POST' },
+  );
+  expect(created.status).toBe(200);
+  const quota = env.BOARDS.get(
+    env.BOARDS.idFromName('mirro:evaluation-session-quota'),
+  );
+  await runInDurableObject(quota, async (_instance, state) => {
+    const values = await state.storage.list();
+    expect(values.size).toBeGreaterThan(0);
+    for (const key of values.keys()) await state.storage.put(key, null);
+  });
+
+  const unavailable = await exports.default.fetch(
+    'http://mirro.test/api/eval/session',
+    { method: 'POST' },
+  );
+  expect(unavailable.status).toBe(503);
+  expect(unavailable.headers.get('cache-control')).toBe('no-store');
+});
 
 it('fails closed when the session rate limiter is unavailable', async () => {
   const response = await worker.fetch(
@@ -826,6 +1031,44 @@ it('retains all acknowledged edits across compaction and eviction', async () => 
   const restored = await exports.default.fetch(endpoint, { headers });
   expect((await restored.json<{ objects: { text: string }[] }>()).objects.map((item) => item.text)).toEqual(['Note 0']);
 }, 15_000);
+
+it('accepts a 256 KiB streamed version request and rejects one byte more', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const encoder = new TextEncoder();
+  const filler = 262_144 - encoder.encode(JSON.stringify({ name: '😀' })).byteLength;
+  const name = 'a'.repeat(filler) + '😀';
+  const stream = (text: string) => {
+    const bytes = encoder.encode(JSON.stringify({ name: text }));
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, bytes.length - 5));
+        controller.enqueue(bytes.subarray(bytes.length - 5));
+        controller.close();
+      },
+    });
+  };
+  const accepted = await exports.default.fetch(`${root}/versions`, { method: 'POST', headers, body: stream(name) });
+  expect(accepted.status).toBe(200);
+  const { id } = await accepted.json<{ id: string }>();
+  const rejected = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers, body: stream('a' + name),
+  });
+  expect(rejected.status).toBe(413);
+  expect(await rejected.text()).toBe('Version request exceeds 256 KiB');
+  for (const body of ['{', JSON.stringify({ name: '  ' })]) {
+    const invalid = await exports.default.fetch(`${root}/versions`, { method: 'POST', headers, body });
+    expect(invalid.status).toBe(400);
+    await invalid.body?.cancel();
+  }
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const history = await exports.default.fetch(`${root}/versions`, { headers });
+  const value = await history.json<{ versions: { id: string; name: string }[] }>();
+  expect(value.versions).toMatchObject([{ id, name }]);
+  expect(value.versions).toHaveLength(1);
+});
 
 it('limits named versions without deleting existing history and frees capacity on deletion', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });

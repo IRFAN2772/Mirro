@@ -29,11 +29,23 @@ protect against distributed abuse or bound other board operations. Keep
 evaluation disabled on public deployments until further safeguards and the
 deployment itself have been verified.
 
-Object create and update request bodies are limited to 256 KiB of UTF-8 data.
-Larger requests receive HTTP 413. The preview keeps oversized new text in the
-input, and size-rejected pending changes remain on the device while later
-independent changes can sync. A rejected pending change is retried when the
-board is reopened; there is not yet a UI to edit or remove that pending change.
+Production evaluation is configured with `EVAL_SESSION_LIMIT='50'`. A
+persistent global counter reserves a slot before board creation; once full,
+new evaluator sessions receive HTTP 507. Quota service unavailability or
+invalid configuration returns HTTP 503 instead of creating a session. Boards
+that already existed when the cap was introduced are not counted, and old
+boards remain usable after the cap is reached. Failed or uncertain
+reservations may still consume slots. Boards are not automatically deleted.
+An operator can raise the limit by changing the Cloudflare configuration and
+deploying. This cap limits only evaluator sessions created after the counter
+was introduced; it is not a bound on total account storage or restore records.
+
+Object create, object update and version-save request bodies are limited to
+256 KiB of UTF-8 data. Larger requests receive HTTP 413. The preview keeps
+oversized new object text and version names in their inputs. Size-rejected
+pending object changes remain on the device while later independent changes
+can sync. A rejected pending change is retried when the board is reopened;
+there is not yet a UI to edit or remove that pending change.
 
 The encoded Yjs board state is limited to 7 MiB, including retained CRDT
 metadata and tombstones. An edit or restore that would exceed this limit

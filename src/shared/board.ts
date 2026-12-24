@@ -1,7 +1,7 @@
 import * as Y from 'yjs';
 
 export const objectTypes = ['sticky', 'rect', 'ellipse', 'text', 'connector', 'frame'] as const;
-export const maxObjectRequestBytes = 256 * 1024;
+export const maxContentRequestBytes = 256 * 1024;
 export const maxNamedVersions = 10;
 export const versionLimitError = `Board has reached the ${maxNamedVersions}-version limit`;
 

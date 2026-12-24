@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Ellipse, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
 import * as Y from 'yjs';
-import { maxObjectRequestBytes, objectTypes, readObjects, versionLimitError, type BoardObject } from '../shared/board';
+import { maxContentRequestBytes, objectTypes, readObjects, versionLimitError, type BoardObject } from '../shared/board';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingObject } from './pending';
 
@@ -473,7 +473,7 @@ export function App() {
         },
         sent: false,
       };
-      if (new TextEncoder().encode(JSON.stringify(item.input)).byteLength > maxObjectRequestBytes) {
+      if (new TextEncoder().encode(JSON.stringify(item.input)).byteLength > maxContentRequestBytes) {
         setError('This object exceeds the 256 KiB limit. Your text remains in the input.');
         return;
       }
@@ -540,6 +540,10 @@ export function App() {
         headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
         body: JSON.stringify({ name: versionName.trim() }),
       });
+      if (response.status === 413 && await response.text() === 'Version request exceeds 256 KiB') {
+        setHistoryError('Version request exceeds 256 KiB. Your name remains in the input.');
+        return;
+      }
       if (response.status === 507 && await response.text() === versionLimitError) {
         setHistoryError(`${versionLimitError}. Delete a version before saving another.`);
         return;

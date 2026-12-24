@@ -491,6 +491,30 @@ test('closing a board preserves pending edits for the same identity only', async
   await page.close();
 });
 
+test('an oversized version name stays in the input and can be shortened', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.owner_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  const name = 'é'.repeat(131_072);
+  await page.getByLabel('Version name').fill(name);
+  await page.getByRole('button', { name: 'Save version' }).click();
+  await expect(page.getByText('Version request exceeds 256 KiB. Your name remains in the input.')).toBeVisible();
+  await expect(page.getByLabel('Version name')).toHaveValue(name);
+  const history = await request.get(`/api/boards/${session.board_id}/versions`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  expect((await history.json()).versions).toHaveLength(0);
+  await page.getByLabel('Version name').fill('Short name');
+  await page.getByRole('button', { name: 'Save version' }).click();
+  await expect(page.getByRole('button', { name: 'Restore Short name' })).toBeVisible();
+  await page.close();
+});
+
 test('a full version history explains how to save after deleting a version', async ({ browser, request }) => {
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; owner_token: string } = await response.json();

@@ -1,13 +1,14 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
 import {
-  isObjectInput, maxNamedVersions, maxObjectRequestBytes, readObjects, versionLimitError,
+  isObjectInput, maxContentRequestBytes, maxNamedVersions, readObjects, versionLimitError,
   type BoardObject, type ObjectInput,
 } from '../shared/board';
 
 type Env = {
   BOARDS: DurableObjectNamespace<Board>;
   EVAL_ENABLED: string;
+  EVAL_SESSION_LIMIT: string;
   EVAL_SESSION_RATE_LIMITER: RateLimit;
 };
 
@@ -19,7 +20,19 @@ type Restore = { id: string; version_id: string; actor_id: string; actor_role: R
 
 const updatesPerSnapshot = 100;
 const maxBoardStateBytes = 7 * 1024 * 1024;
+const evaluationQuotaName = 'mirro:evaluation-session-quota';
+const evaluationReservationCountKey = 'reservation-count';
+const evaluationQuotaUnavailable = {
+  'cache-control': 'no-store',
+  'retry-after': '60',
+};
 const updateKey = (index: number) => `update:${index.toString().padStart(3, '0')}`;
+
+function evaluationSessionLimit(value: unknown): number | null {
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null;
+  const limit = Number(value);
+  return Number.isSafeInteger(limit) ? limit : null;
+}
 
 function boardId(namespace: DurableObjectNamespace<Board>, value: string): DurableObjectId | null {
   try {
@@ -47,7 +60,7 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   text.insert(0, input.text);
 }
 
-async function readObjectRequest(request: Request): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
+async function readContentRequest(request: Request): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
   if (!request.body) return { tooLarge: false, value: await request.json() };
   const reader = request.body.getReader();
   const decoder = new TextDecoder();
@@ -57,8 +70,8 @@ async function readObjectRequest(request: Request): Promise<{ tooLarge: true } |
     const chunk = await reader.read();
     if (chunk.done) break;
     length += chunk.value.byteLength;
-    if (length > maxObjectRequestBytes) {
-      void reader.cancel().catch((error) => console.error('Unable to cancel oversized object request', error));
+    if (length > maxContentRequestBytes) {
+      void reader.cancel().catch((error) => console.error('Unable to cancel oversized content request', error));
       return { tooLarge: true };
     }
     text += decoder.decode(chunk.value, { stream: true });
@@ -89,6 +102,10 @@ export class Board extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.hostname === 'board.internal' && url.pathname === '/internal/evaluation-session-reserve' &&
+      request.method === 'POST') {
+      return this.reserveEvaluationSession();
+    }
     if (url.pathname === '/session' && request.method === 'POST') {
       if (await this.ctx.storage.get('initialized')) return new Response('Already initialized', { status: 409 });
       const roles: Role[] = ['owner', 'editor', 'commenter', 'viewer'];
@@ -156,7 +173,9 @@ export class Board extends DurableObject<Env> {
       if (restoreMatch) return this.serialize(() => this.restoreVersion(restoreMatch[1], identity, role));
       let value: unknown;
       try {
-        value = await request.json();
+        const body = await readContentRequest(request);
+        if (body.tooLarge) return new Response('Version request exceeds 256 KiB', { status: 413 });
+        value = body.value;
       } catch (error) {
         if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
         throw error;
@@ -196,7 +215,7 @@ export class Board extends DurableObject<Env> {
 
     let input: unknown;
     try {
-      const body = await readObjectRequest(request);
+      const body = await readContentRequest(request);
       if (body.tooLarge) return new Response('Object request exceeds 256 KiB', { status: 413 });
       input = body.value;
     } catch (error) {
@@ -205,6 +224,38 @@ export class Board extends DurableObject<Env> {
     }
     const id = objectMatch ? objectMatch[1] : intent ?? crypto.randomUUID();
     return this.serialize(() => this.mutate(id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true'));
+  }
+
+  private async reserveEvaluationSession(): Promise<Response> {
+    const limit = evaluationSessionLimit(this.env.EVAL_SESSION_LIMIT);
+    if (limit === null) {
+      console.error('Invalid evaluation session lifetime limit configuration');
+      return new Response(null, {
+        status: 503, headers: evaluationQuotaUnavailable,
+      });
+    }
+    try {
+      const reserved = await this.ctx.storage.transaction(async (storage) => {
+        const stored = await storage.get<unknown>(evaluationReservationCountKey);
+        if (stored !== undefined &&
+          (typeof stored !== 'number' || !Number.isSafeInteger(stored) || stored < 0)) {
+          throw new Error('Invalid evaluation session reservation count');
+        }
+        const count = stored === undefined ? 0 : stored;
+        if (count >= limit) return false;
+        await storage.put(evaluationReservationCountKey, count + 1);
+        return true;
+      });
+      return new Response(null, {
+        status: reserved ? 204 : 507,
+        headers: reserved ? undefined : { 'cache-control': 'no-store' },
+      });
+    } catch (error) {
+      console.error('Unable to reserve evaluation session lifetime quota', error);
+      return new Response(null, {
+        status: 503, headers: evaluationQuotaUnavailable,
+      });
+    }
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -477,6 +528,36 @@ export default {
       if (!success) {
         return new Response('Too many evaluation sessions', {
           status: 429, headers: { 'cache-control': 'no-store', 'retry-after': '60' },
+        });
+      }
+      const limit = evaluationSessionLimit(env.EVAL_SESSION_LIMIT);
+      if (limit === null) {
+        console.error('Invalid evaluation session lifetime limit configuration');
+        return new Response('Evaluation session quota unavailable', {
+          status: 503, headers: evaluationQuotaUnavailable,
+        });
+      }
+      let reservation: Response;
+      try {
+        const quota = env.BOARDS.get(env.BOARDS.idFromName(evaluationQuotaName));
+        reservation = await quota.fetch('https://board.internal/internal/evaluation-session-reserve', {
+          method: 'POST',
+        });
+      } catch (error) {
+        console.error('Unable to reach evaluation session quota authority', error);
+        return new Response('Evaluation session quota unavailable', {
+          status: 503, headers: evaluationQuotaUnavailable,
+        });
+      }
+      if (reservation.status === 507) {
+        return new Response('Too many evaluation sessions', {
+          status: 507, headers: { 'cache-control': 'no-store' },
+        });
+      }
+      if (reservation.status !== 204) {
+        console.error('Evaluation session quota authority returned an invalid response', reservation.status);
+        return new Response('Evaluation session quota unavailable', {
+          status: 503, headers: evaluationQuotaUnavailable,
         });
       }
       const id = env.BOARDS.newUniqueId();
