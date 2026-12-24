@@ -1,4 +1,4 @@
-import type { Board, Env } from './index';
+import type { Board, Env, Role } from './index';
 
 const sessionCookie = 'mirro_session';
 const stateCookie = 'mirro_oauth_state';
@@ -83,15 +83,40 @@ function boardStub(env: Env, id: string): DurableObjectStub<Board> | null {
   }
 }
 
-async function roleForBoard(env: Env, boardId: string, userId: string): Promise<string | null> {
-  const board = boardStub(env, boardId);
-  if (!board) return null;
-  const response = await board.fetch('https://board.internal/access', {
-    headers: { 'x-mirro-user-id': userId },
+function authorityUnavailable(): Response {
+  return new Response('Board authorization authority unavailable', {
+    status: 503,
+    headers: { 'cache-control': 'no-store', 'retry-after': '60' },
   });
-  if (!response.ok) return null;
-  const value = await response.json<{ role: string }>();
-  return typeof value.role === 'string' ? value.role : null;
+}
+
+async function roleForBoard(env: Env, boardId: string, userId: string): Promise<Role | null | Response> {
+  const board = boardStub(env, boardId);
+  if (!board) return authorityUnavailable();
+  let response: Response;
+  try {
+    response = await board.fetch('https://board.internal/access', {
+      headers: { 'x-mirro-user-id': userId },
+    });
+  } catch (error) {
+    console.error('Board authorization authority unavailable', error);
+    return authorityUnavailable();
+  }
+  if (response.status === 403) return null;
+  if (!response.ok) return authorityUnavailable();
+  let value: unknown;
+  try {
+    value = await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError) return authorityUnavailable();
+    throw error;
+  }
+  if (!value || typeof value !== 'object' || !('role' in value) ||
+    (value.role !== 'owner' && value.role !== 'editor' &&
+      value.role !== 'commenter' && value.role !== 'viewer')) {
+    return authorityUnavailable();
+  }
+  return value.role;
 }
 
 async function createWorkspace(request: Request, env: Env, user: SessionUser): Promise<Response> {
@@ -160,6 +185,7 @@ async function listBoards(env: Env, user: SessionUser, workspaceId: string): Pro
   const boards = [];
   for (const board of result.results) {
     const role = await roleForBoard(env, board.id, user.id);
+    if (role instanceof Response) return role;
     if (role) boards.push({ ...board, role });
   }
   return json({ boards });
@@ -171,6 +197,7 @@ async function boardDetails(env: Env, user: SessionUser, boardId: string): Promi
   ).bind(boardId).first<BoardRecord>();
   if (!board) return textResponse('Board not found', 404);
   const role = await roleForBoard(env, board.id, user.id);
+  if (role instanceof Response) return role;
   if (!role) return textResponse('Forbidden', 403);
   return json({ ...board, role, user_id: `user:${user.id}` });
 }

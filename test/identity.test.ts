@@ -1,5 +1,5 @@
 import { env, exports } from 'cloudflare:workers';
-import { applyD1Migrations } from 'cloudflare:test';
+import { applyD1Migrations, runInDurableObject } from 'cloudflare:test';
 import { beforeAll, expect, it } from 'vitest';
 import migration from '../migrations/0001_identity.sql?raw';
 
@@ -63,6 +63,20 @@ async function invite(cookie: string, boardId: string, role: 'editor' | 'comment
   return await response.json<{ id: string; token: string; role: string }>();
 }
 
+async function failNextAuthorityCheck(boardId: string) {
+  const board = env.BOARDS.get(env.BOARDS.idFromString(boardId));
+  await runInDurableObject(board, (_instance, state) => {
+    const get = state.storage.get;
+    Object.defineProperty(state.storage, 'get', {
+      configurable: true,
+      value() {
+        Object.defineProperty(state.storage, 'get', { configurable: true, value: get });
+        throw new Error('Injected board authority failure');
+      },
+    });
+  });
+}
+
 it('requires explicit OAuth configuration and does not expose credentials', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/auth/github');
   expect(response.status).toBe(503);
@@ -87,6 +101,28 @@ it('creates authenticated workspaces and private boards', async () => {
     headers: { cookie: outsider.cookie },
   });
   expect(denied.status).toBe(403);
+});
+
+it('returns a retryable failure when board authority is unavailable', async () => {
+  const owner = await signedIn('owner-authority');
+  const createdWorkspace = await workspace(owner.cookie);
+  const createdBoard = await board(owner.cookie, createdWorkspace.id);
+
+  await failNextAuthorityCheck(createdBoard.id);
+  const details = await exports.default.fetch(`http://mirro.test/api/boards/${createdBoard.id}`, {
+    headers: { cookie: owner.cookie },
+  });
+  expect(details.status).toBe(503);
+  expect(details.headers.get('retry-after')).toBe('60');
+
+  await failNextAuthorityCheck(createdBoard.id);
+  const discovery = await exports.default.fetch(
+    `http://mirro.test/api/workspaces/${createdWorkspace.id}/boards`,
+    { headers: { cookie: owner.cookie } },
+  );
+  expect(discovery.status).toBe(503);
+  expect(await discovery.text()).toBe('Board authorization authority unavailable');
+  expect(discovery.headers.get('cache-control')).toBe('no-store');
 });
 
 it('redeems role-specific invitations without exposing sibling boards or downgrading roles', async () => {
