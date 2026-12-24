@@ -1,0 +1,579 @@
+import { expect, test } from '@playwright/test';
+
+test('evaluator and browser edits appear live for another viewer', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  expect(response.ok()).toBe(true);
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const editor = await browser.newPage();
+  const viewer = await browser.newPage();
+
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'From the API' },
+  });
+  expect(create.ok()).toBe(true);
+  await expect(viewer.getByText('From the API', { exact: true })).toBeVisible();
+
+  await editor.getByLabel('New sticky').fill('From the browser');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(viewer.getByText('From the browser', { exact: true })).toBeVisible();
+
+  await editor.close();
+  await viewer.close();
+});
+
+test('six browser sessions see concurrent editor additions', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  expect(response.ok()).toBe(true);
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const pages = await Promise.all(Array.from({ length: 6 }, () => browser.newPage()));
+  await Promise.all(pages.map(async (page, index) => {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(index % 2 ? session.editor_token : session.owner_token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByLabel('New sticky').fill(`Editor note ${index}`);
+  }));
+  await Promise.all(pages.map((page) => page.getByRole('button', { name: 'Add sticky' }).click()));
+  const expected = Array.from({ length: 6 }, (_, index) => `Editor note ${index}`);
+  await Promise.all(pages.map(async (page) => {
+    const items = page.getByRole('listitem');
+    await expect(items).toHaveCount(6);
+    expect((await items.allTextContents()).sort()).toEqual(expected);
+    await page.close();
+  }));
+});
+
+test('a disconnected browser reconnects and catches up on missed edits', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.context().setOffline(true);
+  await expect(page.getByText('Offline', { exact: true })).toBeVisible();
+
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'While disconnected' },
+  });
+  expect(create.ok()).toBe(true);
+  await page.context().setOffline(false);
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await expect(page.getByText('While disconnected', { exact: true })).toBeVisible();
+  await page.close();
+});
+
+test('a sticky created offline stays pending and reaches another viewer after reconnect', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const editor = await browser.newPage();
+  const viewer = await browser.newPage();
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await editor.context().setOffline(true);
+  await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
+  await editor.getByLabel('New sticky').fill('Offline idea');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByText('Offline idea', { exact: true })).toBeVisible();
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await expect(viewer.getByText('Offline idea', { exact: true })).toHaveCount(0);
+
+  await editor.context().setOffline(false);
+  await expect(viewer.getByText('Offline idea', { exact: true })).toBeVisible();
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await editor.close();
+  await viewer.close();
+});
+
+test('offline changes and the cached board survive a refresh before syncing', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const editor = await browser.newPage();
+  await editor.goto('/');
+  await editor.getByLabel('Board ID').fill(session.board_id);
+  await editor.getByLabel('Access token').fill(session.editor_token);
+  await editor.getByRole('button', { name: 'Open board' }).click();
+  await expect(editor.getByText('Connected', { exact: true })).toBeVisible();
+  const existing = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Already on board' },
+  });
+  expect(existing.ok()).toBe(true);
+  await expect(editor.getByText('Already on board', { exact: true })).toBeVisible();
+  await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
+  await editor.context().setOffline(true);
+  await editor.getByLabel('New sticky').fill('Keep across refresh');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await editor.reload();
+  await expect(editor.getByText('Already on board', { exact: true })).toBeVisible();
+  await expect(editor.getByText('Keep across refresh', { exact: true })).toBeVisible();
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await editor.context().setOffline(false);
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect((await list.json()).objects.map((object: { text: string }) => object.text).sort())
+    .toEqual(['Already on board', 'Keep across refresh']);
+  await editor.close();
+});
+
+test('pending changes stay isolated when the signed-in identity changes', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const context = await browser.newContext();
+  const editor = await context.newPage();
+  const viewer = await context.newPage();
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await page.goto('http://127.0.0.1:8787');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await context.setOffline(true);
+  await editor.getByLabel('New sticky').fill('Only the editor can sync this');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await context.setOffline(false);
+  await expect(editor.getByRole('alert')).toContainText('Unable to sync pending changes');
+  await expect(viewer.getByText('Only the editor can sync this', { exact: true })).toHaveCount(0);
+
+  const restore = await context.request.post('http://127.0.0.1:8787/api/eval/bootstrap', {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { board_id: session.board_id },
+  });
+  expect(restore.ok()).toBe(true);
+  await expect(viewer.getByText('Only the editor can sync this', { exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await context.close();
+});
+
+test('a lost acknowledgement retries without duplicating a committed sticky', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const editor = await browser.newPage();
+  await editor.goto('/');
+  await editor.getByLabel('Board ID').fill(session.board_id);
+  await editor.getByLabel('Access token').fill(session.editor_token);
+  await editor.getByRole('button', { name: 'Open board' }).click();
+  await expect(editor.getByText('Connected', { exact: true })).toBeVisible();
+  let first = true;
+  await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
+    if (first && route.request().method() === 'POST') {
+      first = false;
+      const saved = await route.fetch();
+      expect(saved.ok()).toBe(true);
+      await route.abort('failed');
+    } else {
+      await route.continue();
+    }
+  });
+  await editor.getByLabel('New sticky').fill('Retry safely');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByRole('alert')).toContainText('Unable to sync pending changes');
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible({ timeout: 15_000 });
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const result: { objects: { text: string }[] } = await list.json();
+  expect(result.objects.map((object) => object.text)).toEqual(['Retry safely']);
+  await editor.close();
+});
+
+test('a malformed success response does not discard a pending sticky', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const editor = await browser.newPage();
+  await editor.goto('/');
+  await editor.getByLabel('Board ID').fill(session.board_id);
+  await editor.getByLabel('Access token').fill(session.editor_token);
+  await editor.getByRole('button', { name: 'Open board' }).click();
+  await expect(editor.getByText('Connected', { exact: true })).toBeVisible();
+  let first = true;
+  await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
+    if (first && route.request().method() === 'POST') {
+      first = false;
+      await route.fulfill({ status: 200, json: {} });
+    } else {
+      await route.continue();
+    }
+  });
+  await editor.getByLabel('New sticky').fill('Still pending');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByRole('alert')).toContainText('Unable to sync pending changes');
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible({ timeout: 15_000 });
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const result: { objects: { text: string }[] } = await list.json();
+  expect(result.objects.map((object) => object.text)).toEqual(['Still pending']);
+  await editor.close();
+});
+
+test('a user can zoom and pan the canvas without changing board objects', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const endpoint = `/api/boards/${session.board_id}/objects`;
+  const create = await request.post(endpoint, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Canvas note' },
+  });
+  expect(create.ok()).toBe(true);
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Canvas note', { exact: true })).toBeVisible();
+  const canvas = page.locator('canvas').first();
+  const before = await canvas.screenshot();
+  await page.getByRole('button', { name: 'Zoom in' }).click();
+  await expect(page.getByLabel('Zoom level')).toHaveText('125%');
+  const zoomed = await canvas.screenshot();
+  expect(zoomed.equals(before)).toBe(false);
+  const bounds = await canvas.boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.mouse.wheel(0, -100);
+  await expect(page.getByLabel('Zoom level')).toHaveText('138%');
+  const wheelZoomed = await canvas.screenshot();
+  expect(wheelZoomed.equals(zoomed)).toBe(false);
+  await page.mouse.move(bounds.x + bounds.width - 80, bounds.y + bounds.height - 80);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + bounds.width - 180, bounds.y + bounds.height - 130, { steps: 5 });
+  await page.mouse.up();
+  const panned = await canvas.screenshot();
+  expect(panned.equals(wheelZoomed)).toBe(false);
+  const list = await request.get(endpoint, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await list.json()).toMatchObject({ objects: [{ x: 80, y: 80 }] });
+  await page.close();
+});
+
+test('collaborators see live cursors that disappear when a user leaves', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const editor = await browser.newPage();
+  const viewer = await browser.newPage();
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await editor.locator('canvas').first().hover({ position: { x: 180, y: 120 } });
+  await expect(viewer.getByLabel('editor cursor')).toBeVisible();
+  await editor.close();
+  await expect(viewer.getByLabel('editor cursor')).toHaveCount(0);
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toEqual({ objects: [] });
+  await viewer.close();
+});
+
+test('an editor can create different object types while offline', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.context().setOffline(true);
+  const types = ['sticky', 'rect', 'ellipse', 'text', 'connector', 'frame'];
+  for (const type of types) {
+    await page.getByLabel('Object type').selectOption(type);
+    await page.getByLabel(`New ${type}`).fill(`Offline ${type}`);
+    await page.getByRole('button', { name: `Add ${type}` }).click();
+  }
+  await expect(page.getByText('6 changes saved locally', { exact: true })).toBeVisible();
+  await page.context().setOffline(false);
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const result: { objects: { type: string; text: string }[] } = await list.json();
+  expect(result.objects.map(({ type, text }) => `${type}:${text}`).sort())
+    .toEqual(types.map((type) => `${type}:Offline ${type}`).sort());
+  await page.close();
+});
+
+test('a local storage failure keeps the unsaved text visible', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.context().setOffline(true);
+  await page.evaluate(() => {
+    const original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key.startsWith('mirro:pending:')) throw new DOMException('Storage full', 'QuotaExceededError');
+      return original.call(this, key, value);
+    };
+  });
+  await page.getByLabel('New sticky').fill('Do not lose this');
+  await page.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(page.getByRole('alert')).toContainText('Unable to save this change locally');
+  await expect(page.getByLabel('New sticky')).toHaveValue('Do not lose this');
+  await page.close();
+});
+
+test('closing a board preserves pending edits for the same identity only', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const page = await browser.newPage();
+  await page.goto('/');
+  async function open(token: string) {
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await open(session.editor_token);
+  await page.context().setOffline(true);
+  await page.getByLabel('New sticky').fill('Pending for editor');
+  await page.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(page.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('button', { name: 'Close board' }).click();
+  await page.context().setOffline(false);
+  await open(session.viewer_token);
+  await expect(page.getByText('Pending for editor', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Close board' }).click();
+  await open(session.editor_token);
+  await expect(page.getByText('Pending for editor', { exact: true })).toBeVisible();
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
+  await page.close();
+});
+
+test('a shared restore preserves an offline editor later creation', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const owner = await browser.newPage();
+  const editor = await browser.newPage();
+  for (const [page, token] of [[owner, session.owner_token], [editor, session.editor_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await owner.getByLabel('New sticky').fill('Before version');
+  await owner.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(owner.getByText('All changes saved', { exact: true })).toBeVisible();
+  await owner.getByLabel('Version name').fill('Baseline');
+  await owner.getByRole('button', { name: 'Save version' }).click();
+  await expect(owner.getByRole('button', { name: 'Restore Baseline' })).toBeVisible();
+
+  await editor.context().setOffline(true);
+  await editor.getByLabel('New sticky').fill('Offline creation');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await owner.getByLabel('New sticky').fill('After version');
+  await owner.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(owner.getByText('All changes saved', { exact: true })).toBeVisible();
+  owner.once('dialog', (dialog) => dialog.accept());
+  await owner.getByRole('button', { name: 'Restore Baseline' }).click();
+  await expect(owner.getByText('After version', { exact: true })).toHaveCount(0);
+  await expect(owner.getByText('Before version', { exact: true })).toBeVisible();
+
+  await editor.context().setOffline(false);
+  await expect(owner.getByText('Offline creation', { exact: true })).toBeVisible();
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await expect(owner.getByText('owner restored Baseline', { exact: true })).toBeVisible();
+  owner.once('dialog', (dialog) => dialog.accept());
+  await owner.getByRole('button', { name: 'Delete Baseline' }).click();
+  await expect(owner.getByRole('button', { name: 'Restore Baseline' })).toHaveCount(0);
+  await expect(owner.getByText('owner restored a removed version', { exact: true })).toBeVisible();
+  await owner.close();
+  await editor.close();
+});
+
+test('a lost create acknowledgement can recover after a restore', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const owner = await browser.newPage();
+  const editor = await browser.newPage();
+  for (const [page, token] of [[owner, session.owner_token], [editor, session.editor_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await owner.getByLabel('Version name').fill('Empty');
+  await owner.getByRole('button', { name: 'Save version' }).click();
+  await expect(owner.getByRole('button', { name: 'Restore Empty' })).toBeVisible();
+  let first = true;
+  await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
+    if (first && route.request().method() === 'POST') {
+      first = false;
+      const saved = await route.fetch();
+      expect(saved.ok()).toBe(true);
+      await route.abort('failed');
+    } else {
+      await route.continue();
+    }
+  });
+  await editor.getByLabel('New sticky').fill('Recover after restore');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByRole('alert')).toContainText('Unable to sync pending changes');
+  await expect(owner.getByText('Recover after restore', { exact: true })).toBeVisible();
+  await editor.context().setOffline(true);
+  await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
+  owner.once('dialog', (dialog) => dialog.accept());
+  await owner.getByRole('button', { name: 'Restore Empty' }).click();
+  await expect(owner.getByText('Recover after restore', { exact: true })).toHaveCount(0);
+  await editor.context().setOffline(false);
+  await expect(owner.getByText('Recover after restore', { exact: true })).toBeVisible();
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await owner.close();
+  await editor.close();
+});
+
+test('a confirmed create missing from the reconnect snapshot recovers after restore', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const owner = await browser.newPage();
+  const editor = await browser.newPage();
+  let dropUpdates = true;
+  await editor.routeWebSocket(`**/api/boards/${session.board_id}/sync`, (socket) => {
+    const server = socket.connectToServer();
+    let first = true;
+    server.onMessage((message) => {
+      if (typeof message !== 'string') {
+        if (!first && dropUpdates) return;
+        first = false;
+      }
+      socket.send(message);
+    });
+  });
+  for (const [page, token] of [[owner, session.owner_token], [editor, session.editor_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await owner.getByLabel('Version name').fill('Empty');
+  await owner.getByRole('button', { name: 'Save version' }).click();
+  await expect(owner.getByRole('button', { name: 'Restore Empty' })).toBeVisible();
+  await editor.getByLabel('New sticky').fill('Awaiting observation');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(editor.getByText('Waiting for board confirmation', { exact: true })).toBeVisible();
+  await expect(owner.getByText('Awaiting observation', { exact: true })).toBeVisible();
+  await editor.context().setOffline(true);
+  owner.once('dialog', (dialog) => dialog.accept());
+  await owner.getByRole('button', { name: 'Restore Empty' }).click();
+  await expect(owner.getByText('Awaiting observation', { exact: true })).toHaveCount(0);
+  dropUpdates = false;
+  await editor.context().setOffline(false);
+  await expect(owner.getByText('Awaiting observation', { exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await owner.close();
+  await editor.close();
+});
+
+test('an offline tab does not confirm another tab change from a stale board', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const context = await browser.newContext();
+  const observer = await context.newPage();
+  const editor = await context.newPage();
+  const owner = await browser.newPage();
+  await editor.routeWebSocket(`**/api/boards/${session.board_id}/sync`, (socket) => {
+    const server = socket.connectToServer();
+    let first = true;
+    server.onMessage((message) => {
+      if (typeof message !== 'string') {
+        if (!first) return;
+        first = false;
+      }
+      socket.send(message);
+    });
+  });
+  for (const [page, token] of [[observer, session.editor_token], [editor, session.editor_token], [owner, session.owner_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await owner.getByLabel('Version name').fill('Empty');
+  await owner.getByRole('button', { name: 'Save version' }).click();
+  await expect(owner.getByRole('button', { name: 'Restore Empty' })).toBeVisible();
+
+  await observer.route(`**/api/boards/${session.board_id}/objects`, (route) => route.abort());
+  let releaseResponse!: () => void;
+  const responseGate = new Promise<void>((resolve) => { releaseResponse = resolve; });
+  await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    const saved = await route.fetch();
+    await responseGate;
+    await route.fulfill({ response: saved });
+  });
+  await editor.getByLabel('New sticky').fill('Recover from stale cache');
+  await editor.getByRole('button', { name: 'Add sticky' }).click();
+  await expect(owner.getByText('Recover from stale cache', { exact: true })).toBeVisible();
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  const { objects }: { objects: { id: string }[] } = await list.json();
+  const update = await request.patch(`/api/boards/${session.board_id}/objects/${objects[0].id}`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    data: { text: 'Confirmed on server' },
+  });
+  expect(update.ok()).toBe(true);
+  await expect(observer.getByText('Confirmed on server', { exact: true })).toBeVisible();
+  await expect(observer.getByText('Offline ready', { exact: true })).toBeVisible();
+  await observer.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    window.dispatchEvent(new Event('offline'));
+  });
+  await expect(observer.getByText('Offline', { exact: true })).toBeVisible();
+  owner.once('dialog', (dialog) => dialog.accept());
+  await owner.getByRole('button', { name: 'Restore Empty' }).click();
+  await expect(owner.getByText('Confirmed on server', { exact: true })).toHaveCount(0);
+  releaseResponse();
+  await expect(editor.getByText('Waiting for board confirmation', { exact: true })).toBeVisible();
+  await observer.waitForTimeout(1000);
+  await expect(observer.getByText('Waiting for board confirmation', { exact: true })).toBeVisible();
+  await observer.unroute(`**/api/boards/${session.board_id}/objects`);
+  await observer.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+    window.dispatchEvent(new Event('online'));
+  });
+  await expect(owner.getByText('Confirmed on server', { exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(observer.getByText('All changes saved', { exact: true })).toBeVisible();
+  await context.close();
+  await owner.close();
+});

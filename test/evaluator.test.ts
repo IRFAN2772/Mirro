@@ -1,0 +1,796 @@
+import { env, exports } from 'cloudflare:workers';
+import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
+import { expect, it } from 'vitest';
+import * as Y from 'yjs';
+import worker from '../src/worker';
+
+async function failNextCompaction(board: DurableObjectStub) {
+  await runInDurableObject(board, (_instance, state) => {
+    const storage = state.storage;
+    const transaction = storage.transaction;
+    Object.defineProperty(storage, 'transaction', {
+      configurable: true,
+      value(callback: (txn: DurableObjectTransaction) => Promise<void>) {
+        Object.defineProperty(storage, 'transaction', { configurable: true, value: transaction });
+        return transaction.call(storage, async (txn) => {
+          Object.defineProperty(txn, 'delete', {
+            configurable: true,
+            value() { throw new Error('Injected compaction failure'); },
+          });
+          return callback(txn);
+        });
+      },
+    });
+  });
+}
+
+it('lets an editor create a sticky that a viewer can read', async () => {
+  const sessionResponse = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST',
+  });
+  expect(sessionResponse.ok).toBe(true);
+  const session = await sessionResponse.json<{
+    board_id: string;
+    editor_token: string;
+    viewer_token: string;
+  }>();
+
+  const create = await exports.default.fetch(
+    `http://mirro.test/api/boards/${session.board_id}/objects`,
+    {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${session.editor_token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Hello' }),
+    },
+  );
+  expect(create.ok).toBe(true);
+  const { id } = await create.json<{ id: string }>();
+
+  const list = await exports.default.fetch(
+    `http://mirro.test/api/boards/${session.board_id}/objects`,
+    { headers: { authorization: `Bearer ${session.viewer_token}` } },
+  );
+  expect(list.ok).toBe(true);
+  expect(await list.json()).toEqual({
+    objects: [{ id, type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Hello' }],
+  });
+});
+
+it('marks evaluator credentials and board data as non-cacheable', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  const session = await response.json<{ board_id: string; viewer_token: string }>();
+  const list = await exports.default.fetch(`http://mirro.test/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(list.headers.get('cache-control')).toBe('no-store');
+});
+
+it('lets an editor update an existing object', async () => {
+  const sessionResponse = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST',
+  });
+  const session = await sessionResponse.json<{
+    board_id: string;
+    owner_token: string;
+    editor_token: string;
+    viewer_token: string;
+  }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const create = await exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Before' }),
+  });
+  const { id } = await create.json<{ id: string }>();
+  const patch = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    body: JSON.stringify({ x: 50, text: 'After' }),
+  });
+  expect(patch.ok).toBe(true);
+
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toEqual({
+    objects: [{ id, type: 'sticky', x: 50, y: 20, w: 200, h: 100, text: 'After' }],
+  });
+});
+
+it('preserves an offline width edit when the server patches only text', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const create = await exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Before' }),
+  });
+  const { id } = await create.json<{ id: string }>();
+  const connection = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { ...headers, upgrade: 'websocket' },
+  });
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.binaryType = 'arraybuffer';
+  const message = () => new Promise<ArrayBuffer>((resolve) => {
+    socket.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const snapshot = message();
+  socket.accept();
+  const state = new Uint8Array(await snapshot);
+  const offline = new Y.Doc();
+  const observer = new Y.Doc();
+  Y.applyUpdate(offline, state);
+  Y.applyUpdate(observer, state);
+  offline.getMap<Y.Map<unknown>>('objects').get(id)?.set('w', 500);
+  const observed = observer.getMap<Y.Map<unknown>>('objects').get(id);
+  if (!observed) throw new Error('Missing board object');
+  const touched = new Set<string>();
+  observed.observe((event) => event.keysChanged.forEach((key) => touched.add(key)));
+
+  const delta = message();
+  const patch = await exports.default.fetch(`${endpoint}/objects/${id}`, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({ text: 'After' }),
+  });
+  expect(patch.ok).toBe(true);
+  const update = new Uint8Array(await delta);
+  Y.applyUpdate(observer, update);
+  expect(touched.has('w')).toBe(false);
+  Y.applyUpdate(offline, update);
+  expect(offline.getMap<Y.Map<unknown>>('objects').get(id)?.get('w')).toBe(500);
+  socket.close();
+  offline.destroy();
+  observer.destroy();
+});
+
+it('retains objects created concurrently by an owner and an editor', async () => {
+  const sessionResponse = await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST',
+  });
+  const session = await sessionResponse.json<{
+    board_id: string;
+    owner_token: string;
+    editor_token: string;
+  }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const responses = await Promise.all(
+    Array.from({ length: 20 }, (_, index) =>
+      exports.default.fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${index % 2 ? session.editor_token : session.owner_token}`,
+        },
+        body: JSON.stringify({
+          type: 'sticky', x: index, y: 0, w: 200, h: 100, text: `Note ${index}`,
+        }),
+      }),
+    ),
+  );
+  expect(responses.every((response) => response.ok)).toBe(true);
+
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  const result = await list.json<{ objects: { text: string }[] }>();
+  expect(result.objects.map((object) => object.text).sort()).toEqual(
+    Array.from({ length: 20 }, (_, index) => `Note ${index}`).sort(),
+  );
+});
+
+it('safely retries a create intent without duplicating or overwriting objects', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; owner_token: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const intent = crypto.randomUUID();
+  const object = { type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Once' };
+  const create = (token: string, value = object) => exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'idempotency-key': intent },
+    body: JSON.stringify(value),
+  });
+  const responses = await Promise.all(Array.from({ length: 10 }, () => create(session.editor_token)));
+  expect(responses.every((item) => item.ok)).toBe(true);
+  const ids = await Promise.all(responses.map(async (item) => (await item.json<{ id: string }>()).id));
+  expect(new Set(ids).size).toBe(1);
+  const patch = await exports.default.fetch(`${endpoint}/${ids[0]}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ text: 'Changed later' }),
+  });
+  expect(patch.ok).toBe(true);
+  await patch.json();
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const replay = await create(session.editor_token);
+  expect(await replay.json()).toEqual({ id: ids[0] });
+  expect((await create(session.owner_token)).status).toBe(409);
+  expect((await create(session.editor_token, { ...object, text: 'Different' })).status).toBe(409);
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await list.json()).toMatchObject({ objects: [{ id: ids[0], text: 'Changed later' }] });
+});
+
+it('rejects unauthorized writes and tokens from another board', async () => {
+  const first = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await first.json<{
+    board_id: string;
+    owner_token: string;
+    commenter_token: string;
+    viewer_token: string;
+  }>();
+  const second = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const other = await second.json<{ owner_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const create = (token?: string) => exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Private' }),
+  });
+  expect((await create(session.commenter_token)).status).toBe(403);
+  expect((await create(session.viewer_token)).status).toBe(403);
+  expect((await create(other.owner_token)).status).toBe(401);
+  expect((await create()).status).toBe(401);
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  expect(await list.json()).toEqual({ objects: [] });
+});
+
+it('rejects malformed or invalid objects without changing the board', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  for (const body of [
+    '{',
+    JSON.stringify({ type: 'unknown', x: 0, y: 0, w: 200, h: 100, text: 'Invalid' }),
+    JSON.stringify({ type: 'sticky', x: 0, y: 0, w: -1, h: 100, text: 'Invalid' }),
+  ]) {
+    const create = await exports.default.fetch(endpoint, { method: 'POST', headers, body });
+    expect(create.status).toBe(400);
+  }
+  const list = await exports.default.fetch(endpoint, { headers });
+  expect(await list.json()).toEqual({ objects: [] });
+});
+
+it('streams API-created objects to a connected viewer', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{
+    board_id: string;
+    editor_token: string;
+    viewer_token: string;
+  }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const connection = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { upgrade: 'websocket', authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(connection.status).toBe(101);
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.binaryType = 'arraybuffer';
+  const message = () => new Promise<ArrayBuffer>((resolve) => {
+    socket.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const initial = message();
+  socket.accept();
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, new Uint8Array(await initial));
+  const next = message();
+  const create = await exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Live' }),
+  });
+  expect(create.ok).toBe(true);
+  Y.applyUpdate(doc, new Uint8Array(await next));
+  expect(doc.getMap('objects').size).toBe(1);
+  socket.close();
+  doc.destroy();
+});
+
+it('preserves authenticated cursor presence across board hibernation', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string; viewer_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/sync`;
+  const sockets = await Promise.all([session.editor_token, session.viewer_token].map(async (token) => {
+    const connection = await exports.default.fetch(endpoint, {
+      headers: { upgrade: 'websocket', authorization: `Bearer ${token}` },
+    });
+    const socket = connection.webSocket;
+    if (!socket) throw new Error('Missing WebSocket');
+    const initial = new Promise((resolve) => socket.addEventListener('message', resolve, { once: true }));
+    socket.accept();
+    await initial;
+    return socket;
+  }));
+  const [editor, viewer] = sockets;
+  const message = () => new Promise<string>((resolve) => {
+    viewer.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const first = message();
+  editor.send(JSON.stringify({ type: 'cursor', x: 25, y: 30, name: 'forged' }));
+  expect(JSON.parse(await first)).toMatchObject({ type: 'cursor', name: 'editor', x: 25, y: 30 });
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const next = message();
+  editor.send(JSON.stringify({ type: 'cursor', x: 40, y: 50 }));
+  expect(JSON.parse(await next)).toMatchObject({ type: 'cursor', name: 'editor', x: 40, y: 50 });
+  editor.close();
+  viewer.close();
+});
+
+it('rejects client-sent binary document updates', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; viewer_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const connection = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { upgrade: 'websocket', authorization: `Bearer ${session.viewer_token}` },
+  });
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  const initial = new Promise((resolve) => socket.addEventListener('message', resolve, { once: true }));
+  const closed = new Promise<number>((resolve) => socket.addEventListener('close', (event) => resolve(event.code), { once: true }));
+  socket.accept();
+  await initial;
+  socket.send(new Uint8Array([0, 0]));
+  expect(await closed).toBe(1008);
+  const list = await exports.default.fetch(`${endpoint}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toEqual({ objects: [] });
+});
+
+it('disconnects a viewer when an update cannot be sent, while preserving the edit', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string; viewer_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const connection = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { upgrade: 'websocket', authorization: `Bearer ${session.viewer_token}` },
+  });
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.accept();
+  const closed = new Promise<number>((resolve) => {
+    socket.addEventListener('close', (event) => resolve(event.code), { once: true });
+  });
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await runInDurableObject(board, (_instance, state) => {
+    const [server] = state.getWebSockets();
+    server.send = () => { throw new Error('Injected send failure'); };
+  });
+  const create = await exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Saved' }),
+  });
+  expect(create.ok).toBe(true);
+  expect(await closed).toBe(1011);
+  const list = await exports.default.fetch(`${endpoint}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toMatchObject({ objects: [{ text: 'Saved' }] });
+});
+
+it('allows an evaluator to open the board using a protected browser session', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; viewer_token: string }>();
+  const bootstrap = await exports.default.fetch('http://mirro.test/api/eval/bootstrap', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${session.viewer_token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ board_id: session.board_id }),
+  });
+  expect(bootstrap.ok).toBe(true);
+  const cookie = bootstrap.headers.get('set-cookie');
+  expect(cookie).toContain('HttpOnly');
+  expect(cookie).toContain('SameSite=Strict');
+  if (!cookie) throw new Error('Missing browser session cookie');
+  const list = await exports.default.fetch(
+    `http://mirro.test/api/boards/${session.board_id}/objects`,
+    { headers: { cookie: cookie.split(';')[0] } },
+  );
+  expect(list.ok).toBe(true);
+  expect(await list.json()).toEqual({ objects: [] });
+});
+
+it('rejects a pending edit if the browser switched to another identity', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string; owner_token: string }>();
+  const bootstrap = await exports.default.fetch('http://mirro.test/api/eval/bootstrap', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    body: JSON.stringify({ board_id: session.board_id }),
+  });
+  const editor = await bootstrap.json<{ user_id: string }>();
+  expect(typeof editor.user_id).toBe('string');
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const create = await exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${session.owner_token}`,
+      'x-mirro-identity': editor.user_id,
+      'idempotency-key': crypto.randomUUID(),
+    },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Wrong user' }),
+  });
+  expect(create.status).toBe(403);
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  expect(await list.json()).toEqual({ objects: [] });
+});
+
+it('rejects unknown board IDs without an internal error', async () => {
+  const response = await exports.default.fetch(
+    `http://mirro.test/api/boards/${'0'.repeat(64)}/objects`,
+    { headers: { authorization: 'Bearer invalid' } },
+  );
+  expect(response.status).toBe(404);
+});
+
+it('keeps test-session creation disabled unless explicitly enabled', async () => {
+  const response = await worker.fetch(
+    new Request('http://mirro.test/api/eval/session', { method: 'POST' }),
+    { ...env, EVAL_ENABLED: 'false' },
+  );
+  expect(response.status).toBe(404);
+});
+
+it('disables previously issued evaluation credentials when evaluation is turned off', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const list = await worker.fetch(new Request(endpoint, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  }), { ...env, EVAL_ENABLED: 'false' });
+  expect(list.status).toBe(404);
+});
+
+it('rejects cross-origin cookie-authenticated writes and WebSockets', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { cookie: `mirro_eval=${session.editor_token}`, origin: 'https://other.example' };
+  const create = await exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Not allowed' }),
+  });
+  expect(create.status).toBe(403);
+  const sync = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { ...headers, upgrade: 'websocket' },
+  });
+  expect(sync.status).toBe(403);
+  const list = await exports.default.fetch(`${endpoint}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await list.json()).toEqual({ objects: [] });
+});
+
+it('restores acknowledged objects and active viewer sync after hibernation', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string; viewer_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const socketResponse = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { upgrade: 'websocket', authorization: `Bearer ${session.viewer_token}` },
+  });
+  const socket = socketResponse.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.binaryType = 'arraybuffer';
+  const message = () => new Promise<ArrayBuffer>((resolve) => {
+    socket.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const initial = message();
+  socket.accept();
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, new Uint8Array(await initial));
+
+  const firstUpdate = message();
+  const first = await exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Before sleep' }),
+  });
+  expect(first.ok).toBe(true);
+  await first.json();
+  Y.applyUpdate(doc, new Uint8Array(await firstUpdate));
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await evictDurableObject(board);
+
+  const list = await exports.default.fetch(`${endpoint}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toMatchObject({ objects: [{ text: 'Before sleep' }] });
+  const nextUpdate = message();
+  const next = await exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 20, y: 20, w: 200, h: 100, text: 'After wake' }),
+  });
+  expect(next.ok).toBe(true);
+  await next.json();
+  Y.applyUpdate(doc, new Uint8Array(await nextUpdate));
+  expect(doc.getMap('objects').size).toBe(2);
+  socket.close();
+  doc.destroy();
+});
+
+it('retains all acknowledged edits across compaction and eviction', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  let versionId = '';
+  for (let index = 0; index < 105; index++) {
+    const create = await exports.default.fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ type: 'sticky', x: index, y: 0, w: 200, h: 100, text: `Note ${index}` }),
+    });
+    expect(create.ok).toBe(true);
+    await create.json();
+    if (index === 0) {
+      const version = await exports.default.fetch(`http://mirro.test/api/boards/${session.board_id}/versions`, {
+        method: 'POST', headers, body: JSON.stringify({ name: 'Before compaction' }),
+      });
+      expect(version.ok).toBe(true);
+      versionId = (await version.json<{ id: string }>()).id;
+    }
+  }
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const list = await exports.default.fetch(endpoint, { headers });
+  const result = await list.json<{ objects: { text: string }[] }>();
+  expect(result.objects.map((object) => object.text).sort()).toEqual(
+    Array.from({ length: 105 }, (_, index) => `Note ${index}`).sort(),
+  );
+  const restore = await exports.default.fetch(
+    `http://mirro.test/api/boards/${session.board_id}/versions/${versionId}/restore`,
+    { method: 'POST', headers },
+  );
+  expect(restore.ok).toBe(true);
+  await restore.json();
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const restored = await exports.default.fetch(endpoint, { headers });
+  expect((await restored.json<{ objects: { text: string }[] }>()).objects.map((item) => item.text)).toEqual(['Note 0']);
+}, 15_000);
+
+it('restores a named version for all board readers and retains it after eviction', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{
+    board_id: string; owner_token: string; editor_token: string; commenter_token: string; viewer_token: string;
+  }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const auth = (token: string) => ({ authorization: `Bearer ${token}` });
+  const create = (text: string) => exports.default.fetch(`${root}/objects`, {
+    method: 'POST',
+    headers: auth(session.editor_token),
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text }),
+  });
+  const original = await create('Original');
+  const { id } = await original.json<{ id: string }>();
+  const version = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST',
+    headers: auth(session.owner_token),
+    body: JSON.stringify({ name: 'Before changes' }),
+  });
+  expect(version.ok).toBe(true);
+  const saved = await version.json<{ id: string }>();
+  const patch = await exports.default.fetch(`${root}/objects/${id}`, {
+    method: 'PATCH',
+    headers: auth(session.editor_token),
+    body: JSON.stringify({ text: 'Changed' }),
+  });
+  expect(patch.ok).toBe(true);
+  await patch.json();
+  const added = await create('Added later');
+  expect(added.ok).toBe(true);
+  await added.json();
+  const denied = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, {
+    method: 'POST', headers: auth(session.viewer_token),
+  });
+  expect(denied.status).toBe(403);
+  await denied.text();
+  const commentDenied = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers: auth(session.commenter_token), body: JSON.stringify({ name: 'Forbidden' }),
+  });
+  expect(commentDenied.status).toBe(403);
+  await commentDenied.text();
+  const restore = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, {
+    method: 'POST', headers: auth(session.editor_token),
+  });
+  expect(restore.ok).toBe(true);
+  await restore.json();
+  await evictDurableObject(env.BOARDS.get(env.BOARDS.idFromString(session.board_id)));
+  const objects = await exports.default.fetch(`${root}/objects`, { headers: auth(session.viewer_token) });
+  expect(await objects.json()).toMatchObject({ objects: [{ id, text: 'Original' }] });
+  const list = await exports.default.fetch(`${root}/versions`, { headers: auth(session.viewer_token) });
+  expect(await list.json()).toMatchObject({
+    versions: [{ id: saved.id, name: 'Before changes' }],
+    restores: [{ version_id: saved.id, actor_role: 'editor' }],
+  });
+  const deniedDelete = await exports.default.fetch(`${root}/versions/${saved.id}`, {
+    method: 'DELETE', headers: auth(session.viewer_token),
+  });
+  expect(deniedDelete.status).toBe(403);
+  const deleted = await exports.default.fetch(`${root}/versions/${saved.id}`, {
+    method: 'DELETE', headers: auth(session.owner_token),
+  });
+  expect(deleted.ok).toBe(true);
+  const missing = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, {
+    method: 'POST', headers: auth(session.editor_token),
+  });
+  expect(missing.status).toBe(404);
+  const afterDelete = await exports.default.fetch(`${root}/versions`, { headers: auth(session.viewer_token) });
+  expect(await afterDelete.json()).toMatchObject({
+    versions: [],
+    restores: [{ version_id: saved.id, actor_role: 'editor' }],
+  });
+});
+
+it('replays an unacknowledged create after a restore without duplicating it', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; owner_token: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const version = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ name: 'Empty board' }),
+  });
+  const saved = await version.json<{ id: string }>();
+  const key = crypto.randomUUID();
+  const create = (recover = false) => exports.default.fetch(`${root}/objects`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${session.editor_token}`, 'idempotency-key': key,
+      ...(recover ? { 'x-mirro-recover': 'true' } : {}),
+    },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text: 'Offline creation' }),
+  });
+  expect((await create()).ok).toBe(true);
+  const restore = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, {
+    method: 'POST', headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  expect(restore.ok).toBe(true);
+  expect((await create()).ok).toBe(true);
+  const before = await exports.default.fetch(`${root}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await before.json()).toEqual({ objects: [] });
+  const replay = await create(true);
+  expect(await replay.json()).toEqual({ id: key });
+  const list = await exports.default.fetch(`${root}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await list.json()).toMatchObject({ objects: [{ id: key, text: 'Offline creation' }] });
+});
+
+it('does not expose an edit when durable storage fails', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const connection = await exports.default.fetch(`${endpoint}/sync`, {
+    headers: { ...headers, upgrade: 'websocket' },
+  });
+  const socket = connection.webSocket;
+  if (!socket) throw new Error('Missing WebSocket');
+  socket.binaryType = 'arraybuffer';
+  const message = () => new Promise<ArrayBuffer>((resolve) => {
+    socket.addEventListener('message', (event) => resolve(event.data), { once: true });
+  });
+  const initial = message();
+  socket.accept();
+  const doc = new Y.Doc();
+  Y.applyUpdate(doc, new Uint8Array(await initial));
+
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await runInDurableObject(board, (_instance, state) => {
+    const storage = state.storage;
+    const put = storage.put;
+    Object.defineProperty(storage, 'put', {
+      configurable: true,
+      value() {
+        Object.defineProperty(storage, 'put', { configurable: true, value: put });
+        throw new Error('Injected storage failure');
+      },
+    });
+  });
+  const create = (text: string) => exports.default.fetch(`${endpoint}/objects`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 200, h: 100, text }),
+  });
+  const next = message();
+  await expect(create('Must not appear')).rejects.toThrow('Injected storage failure');
+  const committed = await create('Committed');
+  expect(committed.ok).toBe(true);
+  Y.applyUpdate(doc, new Uint8Array(await next));
+  const objects = [...doc.getMap<Y.Map<unknown>>('objects').values()];
+  expect(objects).toHaveLength(1);
+  expect(objects[0].get('text')?.toString()).toBe('Committed');
+  socket.close();
+  doc.destroy();
+  await committed.json();
+  await evictDurableObject(board);
+  const list = await exports.default.fetch(`${endpoint}/objects`, { headers });
+  expect(await list.json()).toMatchObject({ objects: [{ text: 'Committed' }] });
+});
+
+it('rolls back a failed compaction before accepting a retry', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const create = (index: number) => exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ type: 'sticky', x: index, y: 0, w: 200, h: 100, text: `Note ${index}` }),
+  });
+  for (let index = 0; index < 99; index++) {
+    const saved = await create(index);
+    expect(saved.ok).toBe(true);
+    await saved.json();
+  }
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await failNextCompaction(board);
+  await expect(create(99)).rejects.toThrow('Injected compaction failure');
+  await evictDurableObject(board);
+  const before = await exports.default.fetch(endpoint, { headers });
+  expect((await before.json<{ objects: unknown[] }>()).objects).toHaveLength(99);
+
+  const retry = await create(99);
+  expect(retry.ok).toBe(true);
+  await retry.json();
+  await evictDurableObject(board);
+  const after = await exports.default.fetch(endpoint, { headers });
+  expect((await after.json<{ objects: unknown[] }>()).objects).toHaveLength(100);
+}, 15_000);
+
+it('commits a restore and its audit record together or neither', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  let versionId = '';
+  for (let index = 0; index < 99; index++) {
+    const saved = await exports.default.fetch(`${root}/objects`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ type: 'sticky', x: index, y: 0, w: 200, h: 100, text: `Note ${index}` }),
+    });
+    expect(saved.ok).toBe(true);
+    await saved.json();
+    if (index === 0) {
+      const version = await exports.default.fetch(`${root}/versions`, {
+        method: 'POST', headers, body: JSON.stringify({ name: 'Baseline' }),
+      });
+      versionId = (await version.json<{ id: string }>()).id;
+    }
+  }
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await failNextCompaction(board);
+  const restore = () => exports.default.fetch(`${root}/versions/${versionId}/restore`, { method: 'POST', headers });
+  await expect(restore()).rejects.toThrow('Injected compaction failure');
+  await evictDurableObject(board);
+  const before = await exports.default.fetch(`${root}/objects`, { headers });
+  expect((await before.json<{ objects: unknown[] }>()).objects).toHaveLength(99);
+  const beforeHistory = await exports.default.fetch(`${root}/versions`, { headers });
+  expect((await beforeHistory.json<{ restores: unknown[] }>()).restores).toHaveLength(0);
+
+  const retry = await restore();
+  expect(retry.ok).toBe(true);
+  await retry.json();
+  await evictDurableObject(board);
+  const after = await exports.default.fetch(`${root}/objects`, { headers });
+  expect((await after.json<{ objects: { text: string }[] }>()).objects.map((item) => item.text)).toEqual(['Note 0']);
+  const afterHistory = await exports.default.fetch(`${root}/versions`, { headers });
+  expect((await afterHistory.json<{ restores: unknown[] }>()).restores).toHaveLength(1);
+}, 15_000);

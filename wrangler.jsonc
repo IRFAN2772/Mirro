@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mirro",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "EVAL_ENABLED": "false"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "BOARDS", "class_name": "Board" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Board"] }
+  ]
+}

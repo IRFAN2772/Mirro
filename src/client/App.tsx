@@ -1,0 +1,738 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Ellipse, Group, Layer, Line, Rect, Stage, Text } from 'react-konva';
+import * as Y from 'yjs';
+import { objectTypes, readObjects, type BoardObject } from '../shared/board';
+import { openBoardCache } from './board-cache';
+import { readPending, removePending, savePending, type PendingObject } from './pending';
+
+type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
+type Session = { board: string; role: Role; userId: string };
+type Cursor = { name: Role; x: number; y: number };
+type Version = { id: string; name: string; created_at: number };
+type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
+type History = { versions: Version[]; restores: Restore[] };
+
+function isRole(value: unknown): value is Role {
+  return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
+}
+
+function isVersion(value: unknown): value is Version {
+  return !!value && typeof value === 'object' &&
+    'id' in value && typeof value.id === 'string' &&
+    'name' in value && typeof value.name === 'string' &&
+    'created_at' in value && typeof value.created_at === 'number' && Number.isFinite(value.created_at);
+}
+
+function isRestore(value: unknown): value is Restore {
+  return !!value && typeof value === 'object' &&
+    'id' in value && typeof value.id === 'string' &&
+    'version_id' in value && typeof value.version_id === 'string' &&
+    'actor_id' in value && typeof value.actor_id === 'string' &&
+    'actor_role' in value && isRole(value.actor_role) &&
+    'created_at' in value && typeof value.created_at === 'number' && Number.isFinite(value.created_at);
+}
+
+async function fetchHistory(session: Session, signal?: AbortSignal): Promise<History> {
+  const response = await fetch(`/api/boards/${session.board}/versions`, {
+    headers: { 'x-mirro-identity': session.userId },
+    signal,
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const value: unknown = await response.json();
+  if (!value || typeof value !== 'object' ||
+    !('versions' in value) || !Array.isArray(value.versions) || !value.versions.every(isVersion) ||
+    !('restores' in value) || !Array.isArray(value.restores) || !value.restores.every(isRestore)) {
+    throw new Error('Invalid version history');
+  }
+  return { versions: value.versions, restores: value.restores };
+}
+
+function BoardShape({ object }: { object: BoardObject }) {
+  const { x, y, w, h, text, type } = object;
+  return (
+    <Group x={x} y={y}>
+      {type === 'ellipse' ? (
+        <Ellipse x={w / 2} y={h / 2} radiusX={w / 2} radiusY={h / 2} fill="#e1e8ff" stroke="#6472b5" />
+      ) : type === 'connector' ? (
+        <Line points={[0, 0, w, h]} stroke="#495278" strokeWidth={2} />
+      ) : type !== 'text' ? (
+        <Rect width={w} height={h} fill={type === 'sticky' ? '#fff1aa' : '#f0f3ff'} stroke="#a8aed0" dash={type === 'frame' ? [6, 4] : undefined} cornerRadius={4} />
+      ) : null}
+      <Text x={10} y={10} width={Math.max(w - 20, 1)} text={text} fontSize={15} fill="#202640" />
+    </Group>
+  );
+}
+
+export function App() {
+  const [board, setBoard] = useState('');
+  const [token, setToken] = useState('');
+  const [session, setSession] = useState<Session | null>(null);
+  const [objects, setObjects] = useState<BoardObject[]>([]);
+  const [cursors, setCursors] = useState<Record<string, Cursor>>({});
+  const [pending, setPending] = useState<PendingObject[]>([]);
+  const [history, setHistory] = useState<History>({ versions: [], restores: [] });
+  const [historyError, setHistoryError] = useState('');
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [versionName, setVersionName] = useState('');
+  const [localReady, setLocalReady] = useState(false);
+  const [cacheReady, setCacheReady] = useState(false);
+  const [serviceWorkerReady, setServiceWorkerReady] = useState(false);
+  const [sessionSaved, setSessionSaved] = useState(false);
+  const [status, setStatus] = useState('Not connected');
+  const [error, setError] = useState('');
+  const [objectText, setObjectText] = useState('');
+  const [objectType, setObjectType] = useState<BoardObject['type']>('sticky');
+  const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  const [viewport, setViewport] = useState({ x: 0, y: 0, scale: 1 });
+  const socketRef = useRef<WebSocket | null>(null);
+  const lastCursor = useRef(0);
+
+  useEffect(() => {
+    try {
+      const saved = sessionStorage.getItem('mirro:active-board');
+      if (!saved) return;
+      const value: unknown = JSON.parse(saved);
+      if (!value || typeof value !== 'object' ||
+        !('board' in value) || typeof value.board !== 'string' || !/^[a-f0-9]{64}$/.test(value.board) ||
+        !('userId' in value) || typeof value.userId !== 'string' || !/^token:[a-f0-9]{64}$/.test(value.userId) ||
+        !('role' in value) || !isRole(value.role)) {
+        throw new Error('Invalid saved session');
+      }
+      setSession({ board: value.board, userId: value.userId, role: value.role });
+      setSessionSaved(true);
+    } catch (cause) {
+      console.error('Unable to restore the board session', cause);
+      setError('Unable to restore the previous board session.');
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const message = 'Offline refresh is unavailable on this device.';
+    if (!('serviceWorker' in navigator)) {
+      setError(message);
+      return;
+    }
+    const timeout = window.setTimeout(() => { if (active) setError(message); }, 10_000);
+    void navigator.serviceWorker.register('/service-worker.js')
+      .then(() => navigator.serviceWorker.ready)
+      .then(() => {
+        if (!active) return;
+        window.clearTimeout(timeout);
+        setServiceWorkerReady(true);
+        setError((current) => current === message ? '' : current);
+      })
+      .catch((cause) => {
+        if (!active) return;
+        console.error('Unable to prepare offline app', cause);
+        window.clearTimeout(timeout);
+        setError(message);
+      });
+    return () => { active = false; window.clearTimeout(timeout); };
+  }, []);
+
+  useEffect(() => {
+    const resize = () => setSize({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, []);
+
+  useEffect(() => {
+    if (!session) return;
+    let doc = new Y.Doc();
+    const url = new URL(`/api/boards/${session.board}/sync`, window.location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    let active = true;
+    let socket: WebSocket | undefined;
+    let retry: number | undefined;
+    let delay = 1000;
+    let cache: Awaited<ReturnType<typeof openBoardCache>> | undefined;
+    let cacheVersion = 0;
+    let cacheLoaded = false;
+    const connectionError = 'The board connection failed. Reconnecting...';
+    const cacheError = 'Unable to cache this board for offline refresh.';
+
+    const cacheObjects = (next: BoardObject[]) => {
+      if (!cache) return;
+      const version = ++cacheVersion;
+      setCacheReady(false);
+      void cache.write(next).then(() => {
+        if (!active || version !== cacheVersion) return;
+        setCacheReady(true);
+        setError((current) => current === cacheError ? '' : current);
+      }).catch((cause) => {
+        if (!active) return;
+        console.error('Unable to cache board', cause);
+        setCacheReady(false);
+        setError(cacheError);
+      });
+    };
+
+    const connect = () => {
+      if (!active) return;
+      if (!navigator.onLine) {
+        setStatus('Offline');
+        return;
+      }
+      setStatus('Connecting');
+      const connection = new WebSocket(url);
+      socket = connection;
+      socketRef.current = connection;
+      connection.binaryType = 'arraybuffer';
+      let firstMessage = true;
+      connection.onmessage = (event: MessageEvent<unknown>) => {
+        if (!active || socket !== connection) return;
+        if (typeof event.data === 'string') {
+          try {
+            const value: unknown = JSON.parse(event.data);
+            if (!value || typeof value !== 'object' || !('type' in value) ||
+              !('id' in value) || typeof value.id !== 'string') throw new Error('Invalid presence');
+            const id = value.id;
+            if (value.type === 'leave') {
+              setCursors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)));
+            } else if (value.type === 'cursor' && 'name' in value && isRole(value.name) &&
+              'x' in value && typeof value.x === 'number' && Number.isFinite(value.x) &&
+              'y' in value && typeof value.y === 'number' && Number.isFinite(value.y)) {
+              const cursor = { name: value.name, x: value.x, y: value.y };
+              setCursors((current) => ({ ...current, [id]: cursor }));
+            } else {
+              throw new Error('Invalid presence');
+            }
+          } catch (cause) {
+            console.error('Unable to read presence update', cause);
+            setError('Unable to read a presence update.');
+            connection.close();
+          }
+          return;
+        }
+        if (!(event.data instanceof ArrayBuffer)) {
+          setError('Received an invalid board update.');
+          connection.close();
+          return;
+        }
+        try {
+          const current = firstMessage ? new Y.Doc() : doc;
+          let next: BoardObject[];
+          try {
+            Y.applyUpdate(current, new Uint8Array(event.data));
+            next = readObjects(current);
+          } catch (cause) {
+            if (current !== doc) current.destroy();
+            throw cause;
+          }
+          if (current !== doc) {
+            doc.destroy();
+            doc = current;
+          }
+          setObjects(next);
+          cacheObjects(next);
+          if (firstMessage) {
+            firstMessage = false;
+            try {
+              const visible = new Set(next.map((object) => object.id));
+              const unseen = readPending(session).filter((item) => item.sent && !visible.has(item.id));
+              if (unseen.length) {
+                unseen.forEach((item) => savePending(session, { ...item, sent: false }));
+                setPending(readPending(session));
+              }
+            } catch (cause) {
+              console.error('Unable to prepare local changes for recovery', cause);
+              setLocalReady(false);
+              setError('Unable to prepare locally saved changes for recovery.');
+            }
+            delay = 1000;
+            setStatus('Connected');
+            setError((current) => current === connectionError ? '' : current);
+          }
+        } catch (cause) {
+          console.error('Unable to apply board update', cause);
+          setError('Unable to read a board update.');
+          connection.close();
+        }
+      };
+      connection.onerror = () => {
+        if (active && socket === connection && navigator.onLine) setError(connectionError);
+      };
+      connection.onclose = () => {
+        if (!active || socket !== connection) return;
+        socketRef.current = null;
+        setCursors({});
+        if (!navigator.onLine) {
+          setStatus('Offline');
+          return;
+        }
+        setStatus('Reconnecting');
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 30_000);
+      };
+    };
+    const offline = () => {
+      window.clearTimeout(retry);
+      const connection = socket;
+      socket = undefined;
+      socketRef.current = null;
+      setCursors({});
+      connection?.close();
+      setStatus('Offline');
+    };
+    const online = () => {
+      window.clearTimeout(retry);
+      if (!cacheLoaded) return;
+      socket?.close();
+      connect();
+    };
+    window.addEventListener('offline', offline);
+    window.addEventListener('online', online);
+    void (async () => {
+      try {
+        cache = await openBoardCache(session.board, session.userId);
+        const saved = await cache.read();
+        if (!active) {
+          cache.close();
+          return;
+        }
+        if (saved) {
+          setObjects(saved);
+          setCacheReady(true);
+        }
+      } catch (cause) {
+        if (!active) return;
+        console.error('Unable to open board cache', cause);
+        setError(cacheError);
+      }
+      cacheLoaded = true;
+      connect();
+    })();
+    return () => {
+      active = false;
+      window.removeEventListener('offline', offline);
+      window.removeEventListener('online', online);
+      window.clearTimeout(retry);
+      socket?.close();
+      socketRef.current = null;
+      cache?.close();
+      doc.destroy();
+    };
+  }, [session]);
+
+  useEffect(() => {
+    if (!session) return;
+    const refresh = () => {
+      try {
+        setPending(readPending(session));
+        setLocalReady(true);
+      } catch (cause) {
+        console.error('Unable to read locally saved changes', cause);
+        setLocalReady(false);
+        setError('Unable to read locally saved changes. They have not been deleted.');
+      }
+    };
+    const changed = (event: StorageEvent) => {
+      if (!event.key || event.key.startsWith('mirro:pending:')) refresh();
+    };
+    refresh();
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, [session]);
+
+  useEffect(() => {
+    if (!session || !localReady || status !== 'Connected') return;
+    const saved = new Set(objects.map((object) => object.id));
+    const confirmed = pending.filter((item) => item.sent && saved.has(item.id));
+    if (!confirmed.length) return;
+    try {
+      confirmed.forEach((item) => removePending(session, item.id));
+      setPending(readPending(session));
+    } catch (cause) {
+      console.error('Unable to clear acknowledged changes', cause);
+      setLocalReady(false);
+      setError('Unable to update locally saved changes. Some pending records may remain.');
+    }
+  }, [session, localReady, status, objects, pending]);
+
+  useEffect(() => {
+    if (!session || !localReady || status !== 'Connected') return;
+    const item = pending.find((change) => !change.sent);
+    if (!item) return;
+    let active = true;
+    let retry: number | undefined;
+    const controller = new AbortController();
+    const send = async () => {
+      try {
+        const response = await fetch(`/api/boards/${session.board}/objects`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'idempotency-key': item.id,
+            'x-mirro-identity': session.userId,
+            'x-mirro-recover': 'true',
+          },
+          body: JSON.stringify(item.input),
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const result: unknown = await response.json();
+        if (!result || typeof result !== 'object' || !('id' in result) || result.id !== item.id) {
+          throw new Error('Invalid acknowledgement');
+        }
+        if (!active) return;
+        const current = readPending(session).find((change) => change.id === item.id);
+        if (current) savePending(session, { ...current, sent: true });
+        setPending(readPending(session));
+        setError((message) => message.startsWith('Unable to sync pending changes.') ? '' : message);
+      } catch (cause) {
+        if (!active) return;
+        console.error('Unable to sync pending change', cause);
+        setError('Unable to sync pending changes. They remain saved locally; retrying.');
+        retry = window.setTimeout(send, 5000);
+      }
+    };
+    void send();
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearTimeout(retry);
+    };
+  }, [session, localReady, status, pending]);
+
+  useEffect(() => {
+    if (!session || status !== 'Connected') return;
+    const controller = new AbortController();
+    void fetchHistory(session, controller.signal).then((value) => {
+      setHistory(value);
+      setHistoryError('');
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      console.error('Unable to load version history', cause);
+      setHistoryError('Unable to load version history.');
+    });
+    return () => controller.abort();
+  }, [session, status]);
+
+  async function openBoard(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError('');
+    setStatus('Connecting');
+    try {
+      const response = await fetch('/api/eval/bootstrap', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ board_id: board.trim() }),
+      });
+      if (!response.ok) throw new Error(`Unable to open board (${response.status}).`);
+      const result: unknown = await response.json();
+      if (!result || typeof result !== 'object' || !('role' in result) || !isRole(result.role) ||
+        !('user_id' in result) || typeof result.user_id !== 'string') {
+        throw new Error('The board returned an invalid session.');
+      }
+      setToken('');
+      const next = { board: board.trim(), role: result.role, userId: result.user_id };
+      try {
+        sessionStorage.setItem('mirro:active-board', JSON.stringify(next));
+        setSessionSaved(true);
+      } catch (cause) {
+        console.error('Unable to save the board session', cause);
+        setSessionSaved(false);
+        setError('Unable to save the session for offline refresh.');
+      }
+      setSession(next);
+    } catch (cause) {
+      setStatus('Not connected');
+      setError(cause instanceof Error ? cause.message : 'Unable to open board.');
+    }
+  }
+
+  function addObject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!session || !localReady || !objectText.trim()) return;
+    setError('');
+    try {
+      const item: PendingObject = {
+        id: crypto.randomUUID(),
+        input: {
+          type: objectType, x: 80 + (objects.length + pending.length) * 20,
+          y: 80 + (objects.length + pending.length) * 20, w: 200, h: 120, text: objectText.trim(),
+        },
+        sent: false,
+      };
+      savePending(session, item);
+      setPending((current) => [...current, item]);
+      setObjectText('');
+    } catch (cause) {
+      console.error('Unable to save a local change', cause);
+      setError('Unable to save this change locally. Your text remains in the input.');
+    }
+  }
+
+  function closeBoard() {
+    if (pending.length && !window.confirm('Pending changes will remain on this device for this identity. Close the board?')) return;
+    try {
+      sessionStorage.removeItem('mirro:active-board');
+    } catch (cause) {
+      console.error('Unable to close the board session', cause);
+      setError('Unable to close this board session.');
+      return;
+    }
+    setSession(null);
+    setBoard('');
+    setToken('');
+    setObjects([]);
+    setCursors({});
+    setPending([]);
+    setHistory({ versions: [], restores: [] });
+    setHistoryError('');
+    setVersionName('');
+    setLocalReady(false);
+    setCacheReady(false);
+    setSessionSaved(false);
+    setStatus('Not connected');
+    setError('');
+    setViewport({ x: 0, y: 0, scale: 1 });
+  }
+
+  async function refreshHistory() {
+    if (!session) return;
+    try {
+      setHistory(await fetchHistory(session));
+      setHistoryError('');
+    } catch (cause) {
+      console.error('Unable to refresh version history', cause);
+      setHistoryError('Unable to refresh version history.');
+    }
+  }
+
+  async function saveVersion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!session || !versionName.trim()) return;
+    setHistoryBusy(true);
+    setHistoryError('');
+    try {
+      const response = await fetch(`/api/boards/${session.board}/versions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
+        body: JSON.stringify({ name: versionName.trim() }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const value: unknown = await response.json();
+      if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string') {
+        throw new Error('Invalid version acknowledgement');
+      }
+      setVersionName('');
+      await refreshHistory();
+    } catch (cause) {
+      console.error('Unable to confirm version save', cause);
+      setHistoryError('Could not confirm version save. Refresh history before retrying.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function restoreVersion(version: Version) {
+    if (!session || !window.confirm('Restore this version for everyone? Offline changes may appear after reconnect.')) return;
+    setHistoryBusy(true);
+    setHistoryError('');
+    try {
+      const response = await fetch(`/api/boards/${session.board}/versions/${version.id}/restore`, {
+        method: 'POST',
+        headers: { 'x-mirro-identity': session.userId },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const value: unknown = await response.json();
+      if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string') {
+        throw new Error('Invalid restore acknowledgement');
+      }
+      await refreshHistory();
+    } catch (cause) {
+      console.error('Unable to confirm version restore', cause);
+      setHistoryError('Could not confirm restore. Refresh the board and history before retrying.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  async function deleteVersion(version: Version) {
+    if (!session || !window.confirm(`Permanently delete version "${version.name}"?`)) return;
+    setHistoryBusy(true);
+    setHistoryError('');
+    try {
+      const response = await fetch(`/api/boards/${session.board}/versions/${version.id}`, {
+        method: 'DELETE',
+        headers: { 'x-mirro-identity': session.userId },
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const value: unknown = await response.json();
+      if (!value || typeof value !== 'object' || !('id' in value) || value.id !== version.id) {
+        throw new Error('Invalid deletion acknowledgement');
+      }
+      await refreshHistory();
+    } catch (cause) {
+      console.error('Unable to confirm version deletion', cause);
+      setHistoryError('Could not confirm version deletion. Refresh history before retrying.');
+    } finally {
+      setHistoryBusy(false);
+    }
+  }
+
+  const savedIds = new Set(objects.map((object) => object.id));
+  const visibleObjects = objects.concat(
+    pending.filter((item) => !savedIds.has(item.id)).map((item) => ({ id: item.id, ...item.input })),
+  );
+  const width = Math.max(size.width - 320, 320);
+  const height = Math.max(size.height - 76, 320);
+  function zoom(factor: number, point: { x: number; y: number }) {
+    setViewport((current) => {
+      const scale = Math.max(0.1, Math.min(8, current.scale * factor));
+      return {
+        scale,
+        x: point.x - ((point.x - current.x) / current.scale) * scale,
+        y: point.y - ((point.y - current.y) / current.scale) * scale,
+      };
+    });
+  }
+  function sendPresence(message: object) {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(JSON.stringify(message));
+    } catch (cause) {
+      console.error('Unable to send presence update', cause);
+      socket.close();
+    }
+  }
+
+  return (
+    <main className="app">
+      <aside className="sidebar">
+        <div className="brand"><span className="mark">M</span><div><strong>Mirro</strong><small>Collaborative whiteboard</small></div></div>
+        <div className="section-label">EVALUATION PREVIEW</div>
+        {!session ? (
+          <form onSubmit={openBoard} className="form">
+            <h1>Open a board</h1>
+            <p>Use a board ID and token from an evaluation session.</p>
+            <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
+            <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
+            <button type="submit">Open board</button>
+          </form>
+        ) : (
+          <>
+            <h1>Live board</h1>
+            <p className="meta">{session.role} access</p>
+            <button type="button" onClick={closeBoard} disabled={historyBusy}>Close board</button>
+            {sessionSaved && serviceWorkerReady && cacheReady && localReady && <p>Offline ready</p>}
+            {(session.role === 'owner' || session.role === 'editor') && (
+              <form onSubmit={addObject} className="form">
+                <label>Object type<select value={objectType} onChange={(event) => {
+                  const selected = objectTypes.find((type) => type === event.target.value);
+                  if (selected) setObjectType(selected);
+                }}>
+                  {objectTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+                </select></label>
+                <label>New {objectType}<input value={objectText} onChange={(event) => setObjectText(event.target.value)} required /></label>
+                <button type="submit" disabled={!localReady}>Add {objectType}</button>
+                {localReady && <p role="status">{pending.length
+                  ? `${pending.length} ${pending.length === 1 ? 'change' : 'changes'} saved locally`
+                  : 'All changes saved'}</p>}
+                {pending.some((change) => change.sent) && <p>Waiting for board confirmation</p>}
+              </form>
+            )}
+            <h2>Board objects <span>{visibleObjects.length}</span></h2>
+            <ul className="object-list">
+              {visibleObjects.map((object) => <li key={object.id}>{object.text || `Untitled ${object.type}`}</li>)}
+            </ul>
+            <section aria-label="Version history">
+              <h2>Version history</h2>
+              <p>Restoring changes the board for everyone. Offline edits may appear after reconnect.</p>
+              {(session.role === 'owner' || session.role === 'editor') && (
+                <form onSubmit={saveVersion} className="form">
+                  <label>Version name<input value={versionName} onChange={(event) => setVersionName(event.target.value)} required /></label>
+                  <button type="submit" disabled={historyBusy || status !== 'Connected' || !localReady || pending.length > 0}>Save version</button>
+                </form>
+              )}
+              <ul className="version-list">
+                {history.versions.map((version) => (
+                  <li key={version.id}>
+                    <span>{version.name}</span>
+                    {(session.role === 'owner' || session.role === 'editor') && (
+                      <div className="version-actions">
+                        <button type="button" aria-label={`Restore ${version.name}`} onClick={() => void restoreVersion(version)}
+                          disabled={historyBusy || status !== 'Connected' || !localReady || pending.length > 0}>Restore</button>
+                        <button type="button" aria-label={`Delete ${version.name}`} onClick={() => void deleteVersion(version)}
+                          disabled={historyBusy || status !== 'Connected'}>Delete</button>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+              {history.restores.map((restore) => (
+                <p key={restore.id}>
+                  <span>{restore.actor_role} restored {history.versions.find((version) => version.id === restore.version_id)?.name ?? 'a removed version'}</span>
+                  {' '}<small title={restore.actor_id}>({restore.actor_id.slice(-8)})</small>
+                </p>
+              ))}
+              <button type="button" disabled={status !== 'Connected' || historyBusy} onClick={() => void refreshHistory()}>Refresh history</button>
+              {historyError && <p className="error" aria-live="polite">{historyError}</p>}
+            </section>
+          </>
+        )}
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="connection" role="status"><span className={status === 'Connected' ? 'dot active' : 'dot'} />{status}</div>
+      </aside>
+      <section className="workspace" aria-label="Whiteboard">
+        <header>
+          <div><strong>{session ? 'Your shared canvas' : 'A little space for big ideas'}</strong><small>{session ? 'Updates appear live' : 'Connect an evaluation board to begin'}</small></div>
+          {session ? (
+            <div className="viewport-controls">
+              <button type="button" aria-label="Zoom out" onClick={() => zoom(0.8, { x: width / 2, y: height / 2 })}>-</button>
+              <output aria-label="Zoom level">{Math.round(viewport.scale * 100)}%</output>
+              <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25, { x: width / 2, y: height / 2 })}>+</button>
+            </div>
+          ) : <span className="badge">EARLY PREVIEW</span>}
+        </header>
+        {session ? (
+          <Stage
+            width={width}
+            height={height}
+            x={viewport.x}
+            y={viewport.y}
+            scaleX={viewport.scale}
+            scaleY={viewport.scale}
+            draggable
+            onMouseMove={(event) => {
+              const now = performance.now();
+              if (now - lastCursor.current < 50) return;
+              const stage = event.target.getStage();
+              const point = stage?.getPointerPosition();
+              if (!stage || !point) return;
+              lastCursor.current = now;
+              sendPresence({
+                type: 'cursor',
+                x: (point.x - stage.x()) / stage.scaleX(),
+                y: (point.y - stage.y()) / stage.scaleY(),
+              });
+            }}
+            onMouseLeave={() => sendPresence({ type: 'leave' })}
+            onDragEnd={(event) => setViewport((current) => ({
+              ...current, x: event.target.x(), y: event.target.y(),
+            }))}
+            onWheel={(event) => {
+              event.evt.preventDefault();
+              const point = event.target.getStage()?.getPointerPosition();
+              if (point) zoom(event.evt.deltaY < 0 ? 1.1 : 1 / 1.1, point);
+            }}
+          >
+            <Layer>{visibleObjects.map((object) => <BoardShape key={object.id} object={object} />)}</Layer>
+          </Stage>
+        ) : <div className="empty"><div className="empty-icon">✦</div><h2>Make room to think.</h2><p>Your board will appear here once connected.</p></div>}
+        {Object.entries(cursors).map(([id, cursor]) => (
+          <div
+            key={id}
+            className="remote-cursor"
+            role="img"
+            aria-label={`${cursor.name} cursor`}
+            style={{ left: viewport.x + cursor.x * viewport.scale, top: 76 + viewport.y + cursor.y * viewport.scale }}
+          >&gt; <span>{cursor.name}</span></div>
+        ))}
+      </section>
+    </main>
+  );
+}
