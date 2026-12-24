@@ -4,6 +4,8 @@ export const aiProvider = 'cloudflare-workers-ai';
 export const maxAiInputBytes = 64 * 1024;
 export const maxAiOutputBytes = 32 * 1024;
 export const maxAiSelectedObjects = 50;
+export const maxSummarySourceChunks = 4;
+export const maxSummaryModelCalls = maxSummarySourceChunks + 1;
 
 export type AiOperation = 'cluster' | 'diagram' | 'summary';
 
@@ -15,6 +17,10 @@ export type ClusterResult = { themes: Array<{ label: string; item_ids: string[] 
 export type DiagramResult = { objects: ObjectInput[] };
 export type SummaryResult = { summary: string; action_items: string[] };
 export type AiResult = ClusterResult | DiagramResult | SummaryResult;
+
+type SummaryFragment = BoardObject & { fragment_index: number; fragment_count: number };
+
+export class SummaryWorkLimitError extends Error {}
 
 export function isAiOperation(value: unknown): value is AiOperation {
   return value === 'cluster' || value === 'diagram' || value === 'summary';
@@ -63,6 +69,127 @@ export function buildPrompt(operation: AiOperation, objects: BoardObject[], requ
     `Return only JSON with this exact shape: ` +
     `{"summary":"string","action_items":["string"]}. ` +
     `Request: ${request.prompt}\nEntire board: ${board}`;
+}
+
+function utf8Bytes(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+function summaryChunkPrompt(parts: SummaryFragment[] | BoardObject[], request: AiCreateInput): string {
+  if (request.operation !== 'summary') throw new Error('AI request operation mismatch');
+  return `Summarize every supplied board fragment without omitting any content and propose concrete actions. ` +
+    `Fragments with the same object id are consecutive parts of that object's text. ` +
+    `Return only JSON with this exact shape: ` +
+    `{"summary":"string","action_items":["string"]}. ` +
+    `Request: ${request.prompt}\nBoard fragments: ${JSON.stringify(parts)}`;
+}
+
+function splitSummaryObject(object: BoardObject, request: AiCreateInput): SummaryFragment[] {
+  const fragments: SummaryFragment[] = [];
+  let start = 0;
+  while (start < object.text.length) {
+    let low = 1;
+    let high = object.text.length - start;
+    let fittingEnd = start;
+    while (low <= high) {
+      const length = Math.floor((low + high) / 2);
+      let end = start + length;
+      if (end < object.text.length) {
+        const previous = object.text.charCodeAt(end - 1);
+        const next = object.text.charCodeAt(end);
+        if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+      }
+      if (end === start) end += object.text.codePointAt(start)! > 0xffff ? 2 : 1;
+      const candidate = [{
+        ...object,
+        text: object.text.slice(start, end),
+        fragment_index: fragments.length + 1,
+        fragment_count: 999999,
+      }];
+      if (utf8Bytes(summaryChunkPrompt(candidate, request)) <= maxAiInputBytes) {
+        fittingEnd = end;
+        low = length + 1;
+      } else {
+        high = length - 1;
+      }
+    }
+    if (fittingEnd === start) throw new Error('AI request instructions exceed the input limit');
+    fragments.push({
+      ...object,
+      text: object.text.slice(start, fittingEnd),
+      fragment_index: fragments.length + 1,
+      fragment_count: 0,
+    });
+    if (fragments.length > maxSummarySourceChunks) {
+      throw new SummaryWorkLimitError(`AI summary needs more than ${maxSummarySourceChunks} chunks`);
+    }
+    start = fittingEnd;
+  }
+  return fragments.map((fragment) => ({ ...fragment, fragment_count: fragments.length }));
+}
+
+export function buildSummaryPrompts(objects: BoardObject[], request: AiCreateInput): string[] {
+  if (request.operation !== 'summary') throw new Error('AI request operation mismatch');
+  const whole = buildPrompt('summary', objects, request);
+  if (utf8Bytes(whole) <= maxAiInputBytes) return [whole];
+
+  const fragments = objects.flatMap((object) =>
+    utf8Bytes(summaryChunkPrompt([object], request)) <= maxAiInputBytes
+      ? [object]
+      : splitSummaryObject(object, request));
+  const prompts: string[] = [];
+  let batch: Array<BoardObject | SummaryFragment> = [];
+  for (const fragment of fragments) {
+    const candidate = [...batch, fragment];
+    if (batch.length && utf8Bytes(summaryChunkPrompt(candidate, request)) > maxAiInputBytes) {
+      prompts.push(summaryChunkPrompt(batch, request));
+      batch = [fragment];
+    } else {
+      batch = candidate;
+    }
+  }
+  if (batch.length) prompts.push(summaryChunkPrompt(batch, request));
+  if (prompts.some((prompt) => utf8Bytes(prompt) > maxAiInputBytes)) {
+    throw new Error('Unable to bound AI summary input');
+  }
+  if (prompts.length > maxSummarySourceChunks) {
+    throw new SummaryWorkLimitError(`AI summary needs more than ${maxSummarySourceChunks} chunks`);
+  }
+  return prompts;
+}
+
+export function buildSummaryMergePrompts(summaries: SummaryResult[], request: AiCreateInput): string[] {
+  if (request.operation !== 'summary') throw new Error('AI request operation mismatch');
+  const build = (parts: SummaryResult[]) =>
+    `Combine all supplied partial summaries into one complete board summary without omitting content. ` +
+    `Preserve concrete actions and do not mention that the board was processed in batches. ` +
+    `Return only JSON with this exact shape: ` +
+    `{"summary":"string","action_items":["string"]}. ` +
+    `Request: ${request.prompt}\nPartial summaries: ${JSON.stringify(parts)}`;
+  const prompts: string[] = [];
+  let batch: SummaryResult[] = [];
+  for (const summary of summaries) {
+    const candidate = [...batch, summary];
+    if (batch.length && utf8Bytes(build(candidate)) > maxAiInputBytes) {
+      prompts.push(build(batch));
+      batch = [summary];
+    } else {
+      batch = candidate;
+    }
+  }
+  if (batch.length) prompts.push(build(batch));
+  if (prompts.some((prompt) => utf8Bytes(prompt) > maxAiInputBytes)) {
+    throw new Error('Unable to bound AI summary merge input');
+  }
+  return prompts;
+}
+
+export function parsePartialSummary(raw: unknown): SummaryResult | null {
+  const result = parseAiResult('summary', raw);
+  if (!result || !('summary' in result) || result.summary.length > 3000 ||
+    result.action_items.length > 10 || result.action_items.some((item) => item.length > 200) ||
+    utf8Bytes(JSON.stringify(result)) > 8 * 1024) return null;
+  return result;
 }
 
 export function parseAiResult(operation: AiOperation, raw: unknown, selectedIds: string[] = []): AiResult | null {

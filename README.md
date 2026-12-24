@@ -132,10 +132,12 @@ Cloudflare Workers AI. A request and its retry key are saved locally for
 recovery; clearing browser storage removes them. Another editor can load a
 shared job ID to undo its changes. These flows have not been verified with a
 real model or deployed queue. AI is not configured in the default deployment;
-requests return HTTP 503. Jobs reject prompts and board input above 64 KiB
-rather than silently omitting content; large boards can therefore require
-chunking, which is not yet implemented. AI job history is currently retained
-without a limit, and recovery scans the retained history, so storage usage and
+requests return HTTP 503. Non-summary jobs reject prompts and board input
+above 64 KiB rather than silently omitting content. Whole-board summaries split
+the complete board into at most 4 input chunks, each capped at 64 KiB, and use
+at most 5 model calls; over-limit summaries fail visibly before enqueueing,
+with no partial board edits. AI job history is currently retained without a
+limit, and recovery scans the retained history, so storage usage and
 scalability must be addressed before enabling the service publicly.
 
 After the preview shows "Offline ready", the app and board cache have been

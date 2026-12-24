@@ -8,8 +8,10 @@ import {
   type ObjectInput,
 } from '../shared/board';
 import {
-  aiProvider, buildPrompt, maxAiInputBytes, parseAiResult, validateAiCreateInput,
-  type AiCreateInput, type AiOperation, type AiResult, type ClusterResult,
+  aiProvider, buildPrompt, buildSummaryMergePrompts, buildSummaryPrompts, maxAiInputBytes,
+  maxSummaryModelCalls, maxSummarySourceChunks, parseAiResult, parsePartialSummary,
+  SummaryWorkLimitError, validateAiCreateInput,
+  type AiCreateInput, type AiOperation, type AiResult, type ClusterResult, type SummaryResult,
 } from './ai';
 import { handleIdentityRequest, sessionUser } from './identity';
 
@@ -312,7 +314,7 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
   if (prepared.status === 204) return;
   if (!prepared.ok) throw new Error(`Unable to prepare AI job: ${prepared.status}`);
   const preparation = await prepared.json<{
-    operation: AiOperation; prompt: string; processing_token: string;
+    operation: AiOperation; prompts: string[]; processing_token: string; request_prompt?: string;
   }>();
   if (!isAiPreparation(preparation)) throw new Error('AI job preparation was invalid');
   if (!env.AI || !env.AI_MODEL) {
@@ -323,22 +325,90 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
     if (!failed.ok) throw new Error(`Unable to persist AI configuration failure: ${failed.status}`);
     return;
   }
-  let output: unknown;
-  try {
-    output = await env.AI.run(env.AI_MODEL, {
-      messages: [{ role: 'user', content: preparation.prompt }],
-      response_format: { type: 'json_object' },
-      max_tokens: 4096,
+  if (preparation.operation === 'summary' &&
+    preparation.prompts.length > maxSummarySourceChunks) {
+    const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
+      code: 'summary_work_limit',
+      message: `Summary requires more than ${maxSummarySourceChunks} bounded model-input chunks`,
+      processing_token: preparation.processing_token,
     });
-  } catch (error) {
-    console.error('Workers AI provider request failed', error);
+    if (!failed.ok) throw new Error(`Unable to persist AI work-limit failure: ${failed.status}`);
+    return;
+  }
+  let modelCalls = 0;
+  const run = async (prompts: string[]): Promise<unknown[] | null> => {
+    if (modelCalls + prompts.length > maxSummaryModelCalls) return null;
+    modelCalls += prompts.length;
+    try {
+      return await Promise.all(prompts.map((prompt) =>
+        env.AI!.run(env.AI_MODEL!, {
+          messages: [{ role: 'user', content: prompt }],
+          response_format: { type: 'json_object' },
+          max_tokens: 4096,
+        }),
+      ));
+    } catch (error) {
+      console.error('Workers AI provider request failed', error);
+      return null;
+    }
+  };
+  const outputs = await run(preparation.prompts);
+  if (!outputs) {
     const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
       code: 'provider_error',
-      message: 'Workers AI request failed',
+      message: preparation.operation === 'summary' && modelCalls >= maxSummaryModelCalls
+        ? `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit`
+        : 'Workers AI request failed',
       processing_token: preparation.processing_token,
     });
     if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
     return;
+  }
+  let output = outputs[0];
+  if (preparation.operation === 'summary') {
+    if (outputs.length === 1) {
+      output = parseAiResult('summary', outputs[0]);
+    } else {
+      let summaries = outputs.map(parsePartialSummary);
+      while (summaries.every((value): value is SummaryResult => value !== null)) {
+        const mergePrompts = buildSummaryMergePrompts(summaries, {
+          operation: 'summary', prompt: preparation.request_prompt ?? '', consent: true,
+        });
+        if (mergePrompts.length >= summaries.length) {
+          throw new Error('AI summary reduction did not make progress');
+        }
+        const reduced = await run(mergePrompts);
+        if (!reduced) {
+          const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
+            code: 'provider_error',
+            message: modelCalls >= maxSummaryModelCalls
+              ? `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit`
+              : 'Workers AI request failed',
+            processing_token: preparation.processing_token,
+          });
+          if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
+          return;
+        }
+        if (reduced.length === 1) {
+          output = parseAiResult('summary', reduced[0]);
+          summaries = [];
+          break;
+        }
+        summaries = reduced.map(parsePartialSummary);
+      }
+      if (summaries.some((value) => value === null)) {
+        output = null;
+      }
+    }
+    if (!output || typeof output !== 'object' || !('summary' in output)) {
+      const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
+        code: 'invalid_output',
+        message: 'Provider summary did not match the required schema',
+        processing_token: preparation.processing_token,
+      });
+      if (!failed.ok) throw new Error(`Unable to persist AI summary failure: ${failed.status}`);
+      return;
+    }
   }
   const applied = await internalAi(env, message.board_id, 'apply', message.job_id, {
     processing_token: preparation.processing_token,
@@ -348,12 +418,15 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
 }
 
 function isAiPreparation(value: unknown): value is {
-  operation: AiOperation; prompt: string; processing_token: string;
+  operation: AiOperation; prompts: string[]; processing_token: string; request_prompt?: string;
 } {
   return !!value && typeof value === 'object' && 'operation' in value &&
     (value.operation === 'cluster' || value.operation === 'diagram' || value.operation === 'summary') &&
-    'prompt' in value && typeof value.prompt === 'string' &&
-    'processing_token' in value && typeof value.processing_token === 'string';
+    'prompts' in value && Array.isArray(value.prompts) && value.prompts.length > 0 &&
+    value.prompts.every((prompt) => typeof prompt === 'string') &&
+    'processing_token' in value && typeof value.processing_token === 'string' &&
+    (value.operation !== 'summary' || 'request_prompt' in value &&
+      typeof value.request_prompt === 'string');
 }
 
 export class Board extends DurableObject<Env> {
@@ -890,8 +963,18 @@ export class Board extends DurableObject<Env> {
             return new Response('All selected objects must exist and be stickies', { status: 409 });
           }
         }
-        const prompt = buildPrompt(input.operation, source, input);
-        if (new TextEncoder().encode(prompt).byteLength > maxAiInputBytes) {
+        let prompts: string[];
+        try {
+          prompts = input.operation === 'summary'
+            ? buildSummaryPrompts(source, input)
+            : [buildPrompt(input.operation, source, input)];
+        } catch (error) {
+          if (error instanceof SummaryWorkLimitError) {
+            return new Response(error.message, { status: 413 });
+          }
+          return new Response('Unable to bound AI input at 64 KiB', { status: 413 });
+        }
+        if (prompts.some((prompt) => new TextEncoder().encode(prompt).byteLength > maxAiInputBytes)) {
           return new Response('AI input exceeds 64 KiB', { status: 413 });
         }
         const now = Date.now();
@@ -965,8 +1048,11 @@ export class Board extends DurableObject<Env> {
       await this.ctx.storage.put(aiJobKey(job.id), running);
       return Response.json({
         operation: job.operation,
-        prompt: buildPrompt(job.operation, job.source_objects, job.request),
+        prompts: job.operation === 'summary'
+          ? buildSummaryPrompts(job.source_objects, job.request)
+          : [buildPrompt(job.operation, job.source_objects, job.request)],
         processing_token: running.processing_token,
+        ...(job.request.operation === 'summary' ? { request_prompt: job.request.prompt } : {}),
       });
     });
     if (match[1] === 'fail') {
