@@ -5,10 +5,13 @@ provides GitHub OAuth sessions, workspaces, private boards, server-authoritative
 board roles, revocable role-specific invitations, an evaluation preview,
 object APIs, pan and zoom, online object selection, text editing, movement and
 resizing, connector attachments, frame membership, per-user undo and redo,
-cursors, and live updates from a per-board Yjs document. Preview cursors show
-evaluation roles rather than user names. Text edits based on the same earlier
-value merge when disjoint; overlapping edits are rejected with a visible
-conflict message so a collaborator's text is not silently overwritten.
+cursors, and live updates from a per-board Yjs document. Existing-object
+geometry edits are saved locally while offline and replayed after reconnect.
+Object comments, member mentions, and in-app notifications are also supported.
+Preview cursors and comments show evaluation roles rather than user names.
+Text edits based on the same earlier value merge when disjoint; overlapping
+edits are rejected with a visible conflict message so a collaborator's text is
+not silently overwritten.
 
 ## Run locally
 
@@ -99,13 +102,28 @@ their active board sockets and subsequent board requests are re-authorized.
 
 This is not yet a production application. Live GitHub OAuth has not been
 verified; multi-selection, object deletion, automatic history checkpoints,
-comments, and exports are not implemented. The preview can move and resize
-existing objects offline. Existing-object geometry changes are stored per board and
-identity, replayed as idempotent partial updates after reconnect, and do not
-overwrite unrelated remote fields. These claims are covered by local Worker
-and type checks, not a production deployment test.
+comment deletion or editing, and exports are not implemented. The preview can
+move and resize existing objects offline. Existing-object geometry changes are
+stored per board and identity, replayed as idempotent partial updates after
+reconnect, and do not overwrite unrelated remote fields. These claims are
+covered by local Worker and browser tests, not a production deployment test.
 Browser edits use the object API; WebSockets deliver server document updates
-and ephemeral cursor presence.
+and ephemeral cursor presence. Object comments are stored in the board's
+Durable Object, bounded to 500 comments per board and 4 KiB per comment.
+Authenticated owners, editors, and commenters can add comments; viewers can
+read them but cannot write. Authors can mention another current board member
+using the member buttons; each distinct non-self mention creates one durable,
+in-app notification. Recipients can view unread notifications, open the linked
+object thread, and mark notifications read. Notification storage is bounded to
+2,000 records per board. The server rechecks the token's current board role for
+every request.
+
+The approved architecture names D1 for comment and notification state, but no
+D1 binding is available in this repository. This local vertical slice therefore
+stores comments, mentions, and notifications in the same board Durable Object
+that authorizes the request. It exposes only hashed board identity keys and
+roles as authenticated mention targets; raw bearer tokens are never exposed.
+Moving records to D1 requires an audited cross-store write and recovery design.
 
 The experimental AI facilitator can request clustering, diagrams and summaries
 through asynchronous jobs, and authorized editors can selectively undo results

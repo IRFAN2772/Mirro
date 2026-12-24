@@ -881,6 +881,47 @@ test('offline geometry edits remain local and replay on reconnect', async ({ bro
   await viewer.close();
 });
 
+test('a commenter can mention a viewer who opens the notified object thread', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; commenter_token: string; viewer_token: string } =
+    await response.json();
+  const created = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Comment target' },
+  });
+  expect(created.ok()).toBe(true);
+
+  const commenter = await browser.newPage();
+  const viewer = await browser.newPage();
+  for (const [page, token] of [
+    [commenter, session.commenter_token],
+    [viewer, session.viewer_token],
+  ] as const) {
+    await openEvaluationAccess(page);
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select Comment target' }).click();
+  }
+
+  await expect(commenter.getByRole('button', { name: /^Mention viewer/ })).toBeVisible();
+  await commenter.getByRole('button', { name: /^Mention viewer/ }).click();
+  const input = commenter.getByRole('textbox', { name: 'Comment' });
+  await input.fill(`${await input.inputValue()}Please review this decision`);
+  await commenter.getByRole('button', { name: 'Add comment' }).click();
+  await expect(commenter.getByLabel('Object comments')).toContainText('Please review this decision');
+
+  await viewer.getByRole('button', { name: 'Refresh notifications' }).click();
+  await expect(viewer.getByText('commenter mentioned you on an object.')).toBeVisible();
+  await viewer.getByRole('button', { name: 'Open thread' }).click();
+  await expect(viewer.getByLabel('Object comments')).toContainText('Please review this decision');
+  await expect(viewer.getByText('No unread notifications.', { exact: true })).toBeVisible();
+  await expect(viewer.getByText('Viewer access is read only.', { exact: true })).toBeVisible();
+  await commenter.close();
+  await viewer.close();
+});
+
 test('a delayed move does not overwrite a concurrent resize', async ({ browser, request }) => {
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
