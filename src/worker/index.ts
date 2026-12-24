@@ -6,7 +6,8 @@ import {
 } from '../shared/board';
 import {
   aiProvider, buildPrompt, buildSummaryMergePrompts, buildSummaryPrompts, maxAiInputBytes,
-  parseAiResult, parsePartialSummary, validateAiCreateInput,
+  maxSummaryModelCalls, maxSummarySourceChunks, parseAiResult, parsePartialSummary,
+  SummaryWorkLimitError, validateAiCreateInput,
   type AiCreateInput, type AiOperation, type AiResult, type ClusterResult, type SummaryResult,
 } from './ai';
 
@@ -218,27 +219,40 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
     if (!failed.ok) throw new Error(`Unable to persist AI configuration failure: ${failed.status}`);
     return;
   }
+  if (preparation.operation === 'summary' &&
+    preparation.prompts.length > maxSummarySourceChunks) {
+    const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
+      code: 'summary_work_limit',
+      message: `Summary requires more than ${maxSummarySourceChunks} bounded model-input chunks`,
+      processing_token: preparation.processing_token,
+    });
+    if (!failed.ok) throw new Error(`Unable to persist AI work-limit failure: ${failed.status}`);
+    return;
+  }
+  let modelCalls = 0;
   const run = async (prompts: string[]): Promise<unknown[] | null> => {
-    const output: unknown[] = [];
+    if (modelCalls + prompts.length > maxSummaryModelCalls) return null;
+    modelCalls += prompts.length;
     try {
-      for (const prompt of prompts) {
-        output.push(await env.AI!.run(env.AI_MODEL!, {
+      return await Promise.all(prompts.map((prompt) =>
+        env.AI!.run(env.AI_MODEL!, {
           messages: [{ role: 'user', content: prompt }],
           response_format: { type: 'json_object' },
           max_tokens: 4096,
-        }));
-      }
+        }),
+      ));
     } catch (error) {
       console.error('Workers AI provider request failed', error);
       return null;
     }
-    return output;
   };
   const outputs = await run(preparation.prompts);
   if (!outputs) {
     const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
       code: 'provider_error',
-      message: 'Workers AI request failed',
+      message: preparation.operation === 'summary' && modelCalls >= maxSummaryModelCalls
+        ? `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit`
+        : 'Workers AI request failed',
       processing_token: preparation.processing_token,
     });
     if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
@@ -261,7 +275,9 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
         if (!reduced) {
           const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
             code: 'provider_error',
-            message: 'Workers AI request failed',
+            message: modelCalls >= maxSummaryModelCalls
+              ? `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit`
+              : 'Workers AI request failed',
             processing_token: preparation.processing_token,
           });
           if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
@@ -504,7 +520,10 @@ export class Board extends DurableObject<Env> {
           prompts = input.operation === 'summary'
             ? buildSummaryPrompts(source, input)
             : [buildPrompt(input.operation, source, input)];
-        } catch {
+        } catch (error) {
+          if (error instanceof SummaryWorkLimitError) {
+            return new Response(error.message, { status: 413 });
+          }
           return new Response('Unable to bound AI input at 64 KiB', { status: 413 });
         }
         if (prompts.some((prompt) => new TextEncoder().encode(prompt).byteLength > maxAiInputBytes)) {

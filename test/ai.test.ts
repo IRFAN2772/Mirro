@@ -5,7 +5,7 @@ import * as Y from 'yjs';
 import worker, { processAiQueueMessage, type Env } from '../src/worker';
 import {
   buildPrompt, buildSummaryMergePrompts, buildSummaryPrompts, maxAiInputBytes,
-  maxAiOutputBytes, parseAiResult, parsePartialSummary,
+  maxAiOutputBytes, maxSummarySourceChunks, parseAiResult, parsePartialSummary,
 } from '../src/worker/ai';
 
 type Session = {
@@ -546,6 +546,7 @@ it('chunks complete board and oversized-object input without exceeding the AI li
   expect(parts.map((part) => part.fragment_index)).toEqual(parts.map((_, index) => index + 1));
   expect(new Set(parts.map((part) => part.fragment_count))).toEqual(new Set([parts.length]));
   expect(parts.map((part) => part.text).join('')).toBe(text);
+  expect(parts.every((part) => !part.text.endsWith('\ud83d'))).toBe(true);
 
   const partials = [
     { summary: 'A'.repeat(3000), action_items: ['Act'] },
@@ -560,6 +561,63 @@ it('chunks complete board and oversized-object input without exceeding the AI li
     action_items: Array.from({ length: 10 }, () => '\u0000'.repeat(200)),
   }))
     .toBeNull();
+});
+
+it('rejects a whole-board summary before enqueue when it exceeds the call bound', async () => {
+  const current = await session();
+  for (let index = 0; index < maxSummarySourceChunks + 1; index++) {
+    await createSticky(current, `${index}:`.concat('x'.repeat(61_000)));
+  }
+  const { aiEnv, messages, calls } = aiEnvironment({
+    summary: 'Must not run', action_items: [],
+  });
+  const response = await worker.fetch(
+    new Request(`http://mirro.test/api/boards/${current.board_id}/ai`, {
+      method: 'POST',
+      headers: { ...auth(current.editor_token), 'idempotency-key': crypto.randomUUID() },
+      body: JSON.stringify({
+        operation: 'summary', prompt: 'Complete coverage', consent: true,
+      }),
+    }),
+    aiEnv,
+  );
+
+  expect(response.status).toBe(413);
+  expect(await response.text()).toContain(`more than ${maxSummarySourceChunks} chunks`);
+  expect(messages).toEqual([]);
+  expect(calls).toEqual([]);
+});
+
+it('bounds a four-chunk summary to five model calls in two rounds', async () => {
+  const current = await session();
+  for (let index = 0; index < maxSummarySourceChunks; index++) {
+    await createSticky(current, `${index}:`.concat('z'.repeat(61_000)));
+  }
+  let mergeCalls = 0;
+  const { aiEnv, messages, calls } = aiEnvironment((inputs) => {
+    const content = String((inputs.messages as Array<{ content: string }>)[0].content);
+    if (!content.includes('Partial summaries: ')) {
+      return { summary: 'p'.repeat(2_500), action_items: [] };
+    }
+    mergeCalls++;
+    return mergeCalls < 3
+      ? { summary: 'm'.repeat(2_500), action_items: [] }
+      : { summary: 'Complete', action_items: [] };
+  });
+  const job = await startAi(current, {
+    operation: 'summary', prompt: 'Complete coverage', consent: true,
+  }, aiEnv);
+
+  await processAiQueueMessage(aiEnv, messages[0]);
+
+  expect(calls).toHaveLength(5);
+  const status = await worker.fetch(
+    new Request(`http://mirro.test/api/boards/${current.board_id}/ai/${job.id}`, {
+      headers: auth(current.viewer_token),
+    }),
+    aiEnv,
+  );
+  expect(await status.json()).toMatchObject({ state: 'complete', change_count: 1 });
 });
 
 it('summarizes every >64 KiB batch before merging and applying one result', async () => {

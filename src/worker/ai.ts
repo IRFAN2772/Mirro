@@ -4,6 +4,8 @@ export const aiProvider = 'cloudflare-workers-ai';
 export const maxAiInputBytes = 64 * 1024;
 export const maxAiOutputBytes = 32 * 1024;
 export const maxAiSelectedObjects = 50;
+export const maxSummarySourceChunks = 4;
+export const maxSummaryModelCalls = maxSummarySourceChunks + 1;
 
 export type AiOperation = 'cluster' | 'diagram' | 'summary';
 
@@ -17,6 +19,8 @@ export type SummaryResult = { summary: string; action_items: string[] };
 export type AiResult = ClusterResult | DiagramResult | SummaryResult;
 
 type SummaryFragment = BoardObject & { fragment_index: number; fragment_count: number };
+
+export class SummaryWorkLimitError extends Error {}
 
 export function isAiOperation(value: unknown): value is AiOperation {
   return value === 'cluster' || value === 'diagram' || value === 'summary';
@@ -81,36 +85,45 @@ function summaryChunkPrompt(parts: SummaryFragment[] | BoardObject[], request: A
 }
 
 function splitSummaryObject(object: BoardObject, request: AiCreateInput): SummaryFragment[] {
-  const characters = Array.from(object.text);
   const fragments: SummaryFragment[] = [];
   let start = 0;
-  while (start < characters.length) {
+  while (start < object.text.length) {
     let low = 1;
-    let high = characters.length - start;
-    let fitting = 0;
+    let high = object.text.length - start;
+    let fittingEnd = start;
     while (low <= high) {
       const length = Math.floor((low + high) / 2);
+      let end = start + length;
+      if (end < object.text.length) {
+        const previous = object.text.charCodeAt(end - 1);
+        const next = object.text.charCodeAt(end);
+        if (previous >= 0xd800 && previous <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+      }
+      if (end === start) end += object.text.codePointAt(start)! > 0xffff ? 2 : 1;
       const candidate = [{
         ...object,
-        text: characters.slice(start, start + length).join(''),
+        text: object.text.slice(start, end),
         fragment_index: fragments.length + 1,
         fragment_count: 999999,
       }];
       if (utf8Bytes(summaryChunkPrompt(candidate, request)) <= maxAiInputBytes) {
-        fitting = length;
+        fittingEnd = end;
         low = length + 1;
       } else {
         high = length - 1;
       }
     }
-    if (fitting === 0) throw new Error('AI request instructions exceed the input limit');
+    if (fittingEnd === start) throw new Error('AI request instructions exceed the input limit');
     fragments.push({
       ...object,
-      text: characters.slice(start, start + fitting).join(''),
+      text: object.text.slice(start, fittingEnd),
       fragment_index: fragments.length + 1,
       fragment_count: 0,
     });
-    start += fitting;
+    if (fragments.length > maxSummarySourceChunks) {
+      throw new SummaryWorkLimitError(`AI summary needs more than ${maxSummarySourceChunks} chunks`);
+    }
+    start = fittingEnd;
   }
   return fragments.map((fragment) => ({ ...fragment, fragment_count: fragments.length }));
 }
@@ -138,6 +151,9 @@ export function buildSummaryPrompts(objects: BoardObject[], request: AiCreateInp
   if (batch.length) prompts.push(summaryChunkPrompt(batch, request));
   if (prompts.some((prompt) => utf8Bytes(prompt) > maxAiInputBytes)) {
     throw new Error('Unable to bound AI summary input');
+  }
+  if (prompts.length > maxSummarySourceChunks) {
+    throw new SummaryWorkLimitError(`AI summary needs more than ${maxSummarySourceChunks} chunks`);
   }
   return prompts;
 }
@@ -172,7 +188,7 @@ export function parsePartialSummary(raw: unknown): SummaryResult | null {
   const result = parseAiResult('summary', raw);
   if (!result || !('summary' in result) || result.summary.length > 3000 ||
     result.action_items.length > 10 || result.action_items.some((item) => item.length > 200) ||
-    utf8Bytes(JSON.stringify(result)) > 20 * 1024) return null;
+    utf8Bytes(JSON.stringify(result)) > 8 * 1024) return null;
   return result;
 }
 
