@@ -194,6 +194,7 @@ export function App() {
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
   const pendingGeometryRef = useRef<GeometryChange | null>(null);
+  const objectsRef = useRef<BoardObject[]>([]);
   const textEditingId = useRef<string | null>(null);
   const textDirty = useRef(false);
   const textBase = useRef('');
@@ -346,6 +347,7 @@ export function App() {
             doc.destroy();
             doc = current;
           }
+          objectsRef.current = next;
           setObjects(next);
           cacheObjects(next);
           const pending = pendingGeometryRef.current;
@@ -421,6 +423,7 @@ export function App() {
           return;
         }
         if (saved) {
+          objectsRef.current = saved;
           setObjects(saved);
           setCacheReady(true);
         }
@@ -658,7 +661,14 @@ export function App() {
         throw new Error('Invalid object update acknowledgement');
       }
       if (record) {
-        if (typeof patch.text === 'string') textDirty.current = false;
+        if (typeof patch.text === 'string') {
+          if (!('text' in result) || typeof result.text !== 'string') {
+            throw new Error('Invalid object update acknowledgement');
+          }
+          textDirty.current = false;
+          const authoritative = objectsRef.current.find((object) => object.id === id)?.text ?? result.text;
+          setSelectedText(authoritative);
+        }
         setUndoStack((stack) => [...stack.slice(-49), { id, before, after: patch }]);
         setRedoStack([]);
       }
@@ -730,6 +740,7 @@ export function App() {
     setSession(null);
     setBoard('');
     setToken('');
+    objectsRef.current = [];
     setObjects([]);
     setCursors({});
     setPending([]);

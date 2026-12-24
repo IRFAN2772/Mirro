@@ -139,15 +139,23 @@ function hasValidReferences(doc: Y.Doc): boolean {
 type TextChange = { start: number; end: number; insert: string };
 
 function textChange(base: string, next: string): TextChange {
-  let start = 0;
-  while (start < base.length && start < next.length && base[start] === next[start]) start++;
-  let end = base.length;
-  let nextEnd = next.length;
-  while (end > start && nextEnd > start && base[end - 1] === next[nextEnd - 1]) {
-    end--;
-    nextEnd--;
+  const basePoints = Array.from(base);
+  const nextPoints = Array.from(next);
+  let startPoint = 0;
+  while (startPoint < basePoints.length && startPoint < nextPoints.length &&
+    basePoints[startPoint] === nextPoints[startPoint]) startPoint++;
+  let endPoint = basePoints.length;
+  let nextEndPoint = nextPoints.length;
+  while (endPoint > startPoint && nextEndPoint > startPoint &&
+    basePoints[endPoint - 1] === nextPoints[nextEndPoint - 1]) {
+    endPoint--;
+    nextEndPoint--;
   }
-  return { start, end, insert: next.slice(start, nextEnd) };
+  return {
+    start: basePoints.slice(0, startPoint).join('').length,
+    end: basePoints.slice(0, endPoint).join('').length,
+    insert: nextPoints.slice(startPoint, nextEndPoint).join(''),
+  };
 }
 
 function changesConflict(left: TextChange, right: TextChange): boolean {
@@ -1167,7 +1175,8 @@ export class Board extends DurableObject<Env> {
       candidate.destroy();
       return new Response('Invalid connector or frame reference', { status: 400 });
     }
-    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ?? Response.json({ id });
+    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ??
+      Response.json(patch && fields.includes('text') ? { id, text: input.text } : { id });
   }
 
   private async commit(candidate: Y.Doc, records: Record<string, unknown>): Promise<Response | null> {

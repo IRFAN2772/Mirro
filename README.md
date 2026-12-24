@@ -5,7 +5,9 @@ provides an evaluation-only board preview, object APIs, server-side role checks,
 pan and zoom, online object selection, text editing, movement and resizing,
 connector attachments, frame membership, per-user undo and redo, cursors, and
 live updates from a per-board Yjs document. Preview cursors show evaluation
-roles rather than user names.
+roles rather than user names. Text edits based on the same earlier value merge
+when disjoint; overlapping edits are rejected with a visible conflict message
+so a collaborator's text is not silently overwritten.
 
 ## Run locally
 

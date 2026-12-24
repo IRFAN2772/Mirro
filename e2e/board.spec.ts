@@ -1104,6 +1104,8 @@ test('disjoint text edits from two browser editors merge', async ({ browser, req
   ]);
   await expect(owner.getByRole('button', { name: 'Select hello brave world!' })).toBeVisible();
   await expect(editor.getByRole('button', { name: 'Select hello brave world!' })).toBeVisible();
+  await expect(owner.getByLabel('Selected object text')).toHaveValue('hello brave world!');
+  await expect(editor.getByLabel('Selected object text')).toHaveValue('hello brave world!');
   await owner.close();
   await editor.close();
 });
