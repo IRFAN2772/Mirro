@@ -825,16 +825,59 @@ test('an editor can move and an owner can resize an object for a live viewer', a
   expect(result.objects[0].y).toBeCloseTo(120, 0);
   expect(result.objects[0].w).toBeGreaterThan(260);
   expect(result.objects[0].h).toBeGreaterThan(145);
-  const patchesBeforeOffline = editorPatches.length;
-  await editor.context().setOffline(true);
-  await expect(editor.getByText('Existing objects can only be edited while connected.', { exact: true })).toBeVisible();
-  await editor.mouse.move(editorBounds.x + 200, editorBounds.y + 180);
-  await editor.mouse.down();
-  await editor.mouse.move(editorBounds.x + 250, editorBounds.y + 210, { steps: 3 });
-  await editor.mouse.up();
-  expect(editorPatches).toHaveLength(patchesBeforeOffline);
   await editor.close();
   await owner.close();
+  await viewer.close();
+});
+
+test('offline geometry edits remain local and replay on reconnect', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Offline move' },
+  });
+  expect(create.ok()).toBe(true);
+  const editor = await browser.newPage();
+  const viewer = await browser.newPage();
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await openEvaluationAccess(page);
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select Offline move' }).click();
+  }
+  const bounds = await editor.locator('canvas').first().boundingBox();
+  if (!bounds) throw new Error('Editor canvas is not visible');
+  await editor.context().setOffline(true);
+  await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
+  await expect(editor.getByText(
+    'Move and resize changes are saved on this device until reconnect.', { exact: true },
+  )).toBeVisible();
+  await editor.mouse.move(bounds.x + 150, bounds.y + 140);
+  await editor.mouse.down();
+  await editor.mouse.move(bounds.x + 200, bounds.y + 180, { steps: 4 });
+  await editor.mouse.up();
+  await expect(editor.getByLabel('Selected object geometry')).toContainText('x 130, y 120, 200 × 120');
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await expect(viewer.getByLabel('Selected object geometry')).toContainText('x 80, y 80, 200 × 120');
+
+  await editor.reload();
+  await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
+  await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await editor.getByRole('button', { name: 'Select Offline move' }).click();
+  await expect(editor.getByLabel('Selected object geometry')).toContainText('x 130, y 120, 200 × 120');
+  await editor.context().setOffline(false);
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await expect(viewer.getByLabel('Selected object geometry')).toContainText('x 130, y 120, 200 × 120');
+  const result = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await result.json()).toMatchObject({
+    objects: [{ x: 130, y: 120, w: 200, h: 120, text: 'Offline move' }],
+  });
+  await editor.close();
   await viewer.close();
 });
 

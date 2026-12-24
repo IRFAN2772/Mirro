@@ -185,6 +185,55 @@ it('keeps emoji code points intact when computing collaborative text edits', { t
   expect(await changed.json<{ text: string }>()).toEqual({ id, text: '😃!' });
 });
 
+it('replays an authorized partial edit once without overwriting a remote field', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{
+    board_id: string;
+    owner_token: string;
+    editor_token: string;
+    viewer_token: string;
+  }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const create = await exports.default.fetch(endpoint, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Before' }),
+  });
+  const { id } = await create.json<{ id: string }>();
+  const remote = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ text: 'Changed while offline' }),
+  });
+  expect(remote.ok).toBe(true);
+
+  const intent = crypto.randomUUID();
+  const offlineEdit = {
+    method: 'PATCH',
+    headers: {
+      authorization: `Bearer ${session.editor_token}`,
+      'idempotency-key': intent,
+      'x-mirro-recover': 'true',
+    },
+    body: JSON.stringify({ x: 75, w: 300 }),
+  };
+  expect((await exports.default.fetch(`${endpoint}/${id}`, offlineEdit)).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${id}`, offlineEdit)).ok).toBe(true);
+
+  const forbidden = await exports.default.fetch(`${endpoint}/${id}`, {
+    ...offlineEdit,
+    headers: { ...offlineEdit.headers, authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(forbidden.status).toBe(403);
+
+  const list = await exports.default.fetch(endpoint, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(await list.json()).toEqual({
+    objects: [{ id, type: 'sticky', x: 75, y: 20, w: 300, h: 100, text: 'Changed while offline' }],
+  });
+});
+
 it('preserves an offline width edit when the server patches only text', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
   const session = await response.json<{ board_id: string; editor_token: string }>();
@@ -1335,6 +1384,58 @@ it('replays an unacknowledged create after a restore without duplicating it', as
     headers: { authorization: `Bearer ${session.editor_token}` },
   });
   expect(await list.json()).toMatchObject({ objects: [{ id: key, text: 'Offline creation' }] });
+});
+
+it('acknowledges committed edit replay after restore and conflicts with unapplied offline edits', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
+  const session = await response.json<{ board_id: string; owner_token: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const owner = { authorization: `Bearer ${session.owner_token}` };
+  const editor = { authorization: `Bearer ${session.editor_token}` };
+  const version = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST',
+    headers: owner,
+    body: JSON.stringify({ name: 'Empty board' }),
+  });
+  const saved = await version.json<{ id: string }>();
+  const create = await exports.default.fetch(`${root}/objects`, {
+    method: 'POST',
+    headers: owner,
+    body: JSON.stringify({ type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Temporary' }),
+  });
+  const { id } = await create.json<{ id: string }>();
+  const committedKey = crypto.randomUUID();
+  const committedEdit = {
+    method: 'PATCH',
+    headers: {
+      ...editor, 'idempotency-key': committedKey, 'x-mirro-recover': 'true',
+    },
+    body: JSON.stringify({ x: 50 }),
+  };
+  const pendingKey = crypto.randomUUID();
+  const pendingEdit = {
+    method: 'PATCH',
+    headers: {
+      ...editor, 'idempotency-key': pendingKey, 'x-mirro-recover': 'true',
+    },
+    body: JSON.stringify({ w: 320 }),
+  };
+  expect((await exports.default.fetch(`${root}/objects/${id}`, committedEdit)).ok).toBe(true);
+  const restore = await exports.default.fetch(`${root}/versions/${saved.id}/restore`, {
+    method: 'POST', headers: owner,
+  });
+  expect(restore.ok).toBe(true);
+
+  const replay = await exports.default.fetch(`${root}/objects/${id}`, committedEdit);
+  expect(await replay.json()).toEqual({ id });
+  const pending = await exports.default.fetch(`${root}/objects/${id}`, pendingEdit);
+  expect(pending.status).toBe(409);
+  expect(await pending.json()).toEqual({
+    code: 'edit_target_unavailable',
+    message: 'The edit target was removed by a board restore.',
+  });
+  const list = await exports.default.fetch(`${root}/objects`, { headers: editor });
+  expect(await list.json()).toEqual({ objects: [] });
 });
 
 it('does not expose an edit when durable storage fails', async () => {

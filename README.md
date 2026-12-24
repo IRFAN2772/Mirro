@@ -50,8 +50,9 @@ Object create, object update and version-save request bodies are limited to
 256 KiB of UTF-8 data. Larger requests receive HTTP 413. The preview keeps
 oversized new object text and version names in their inputs. Size-rejected
 pending object changes remain on the device while later independent changes
-can sync. A rejected pending change is retried when the board is reopened;
-there is not yet a UI to edit or remove that pending change.
+can sync. A rejected pending change is retried when the board is reopened.
+Rejected changes can be discarded from the local pending-change prompt, but
+cannot otherwise be edited there yet.
 
 The encoded Yjs board state is limited to 7 MiB, including retained CRDT
 metadata and tombstones. An edit or restore that would exceed this limit
@@ -98,8 +99,11 @@ their active board sockets and subsequent board requests are re-authorized.
 
 This is not yet a production application. Live GitHub OAuth has not been
 verified; multi-selection, object deletion, automatic history checkpoints,
-comments, and exports are not implemented. Existing objects can be moved and
-resized only while connected.
+comments, and exports are not implemented. The preview can move and resize
+existing objects offline. Existing-object geometry changes are stored per board and
+identity, replayed as idempotent partial updates after reconnect, and do not
+overwrite unrelated remote fields. These claims are covered by local Worker
+and type checks, not a production deployment test.
 Browser edits use the object API; WebSockets deliver server document updates
 and ephemeral cursor presence.
 
@@ -118,11 +122,15 @@ scalability must be addressed before enabling the service publicly.
 
 After the preview shows "Offline ready", the app and board cache have been
 prepared for an offline reload. Browser storage eviction or a failed cache
-update can still prevent an offline reload. New objects are stored locally, scoped to the board and
-evaluation identity, and retried idempotently after reconnect. A change
-stays pending until the server acknowledges it and the board shows it. Clearing
-browser storage removes locally cached data and any unsent changes. Revocation
-cannot erase data already stored on a device.
+update can still prevent an offline reload. New objects and existing-object
+move/resize changes are stored locally, scoped to the board and evaluation
+identity, and retried idempotently after reconnect.
+A change stays pending until the server acknowledges it and the board shows it.
+If a restore removed an offline edit's target, the edit is not applied and the
+deleted content is not revived: the local intent remains on the device with an
+explicit conflict message and can be discarded. Clearing browser storage removes
+locally cached data and any unsent changes. Revocation cannot erase data already
+stored on a device.
 
 Use "Close board" to return to the evaluation login. Pending changes remain
 on the device for the same board and identity; closing a board is not sign-out.

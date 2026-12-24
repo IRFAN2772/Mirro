@@ -26,7 +26,7 @@ export type Env = {
 };
 
 export type { Role } from '../shared/identity';
-type CreateIntent = { actor: string; input: string };
+type ObjectIntent = { actor: string; input: string; operation?: 'create' | 'edit'; target?: string };
 type Presence = { id: string; identity: string; role: Role; x?: number; y?: number };
 type Version = { id: string; name: string; created_at: number; state: Uint8Array };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
@@ -122,6 +122,16 @@ function principalKey(userId: string): string {
 
 function isRole(value: unknown): value is Role {
   return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
+}
+
+function objectIntentInput(input: Record<string, unknown>, patch: boolean): string {
+  if (!patch) {
+    return JSON.stringify([
+      input.type, input.x, input.y, input.w, input.h, input.text,
+      input.startId, input.endId, input.frameId,
+    ]);
+  }
+  return JSON.stringify(Object.keys(input).sort().map((key) => [key, input[key]]));
 }
 
 function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
@@ -505,7 +515,7 @@ export class Board extends DurableObject<Env> {
     ) return new Response('Not found', { status: 404 });
     if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
     const intent = request.headers.get('idempotency-key');
-    if (intent !== null && (objectMatch || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(intent))) {
+    if (intent !== null && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(intent)) {
       return new Response('Invalid idempotency key', { status: 400 });
     }
     const recovery = request.headers.get('x-mirro-recover');
@@ -537,7 +547,7 @@ export class Board extends DurableObject<Env> {
       }
     }
     return this.serialize(() => this.mutate(
-      id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true', expected,
+      id, Boolean(objectMatch), input, identity, intent, recovery === 'true', expected,
     ));
   }
 
@@ -1251,22 +1261,21 @@ export class Board extends DurableObject<Env> {
   }
 
   private async mutate(
-    id: string, patch: boolean, input: unknown, actor: string, idempotent: boolean, recover: boolean,
+    id: string, patch: boolean, input: unknown, actor: string, intentId: string | null, recover: boolean,
     expected?: Record<string, unknown>,
   ): Promise<Response> {
     const currentRole = await this.ctx.storage.get<Role>(actor);
     if (currentRole !== 'owner' && currentRole !== 'editor') {
       return new Response('Forbidden', { status: 403 });
     }
-    const current = patch ? readObjects(this.doc).find((object) => object.id === id) : undefined;
-    if (patch && !current) return new Response('Not found', { status: 404 });
     let fields: string[] = [];
     let textBase: string | undefined;
+    let patchInput: Record<string, unknown> | undefined;
     if (patch) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return new Response('Invalid object', { status: 400 });
       }
-      const patchInput = input as Record<string, unknown>;
+      patchInput = input as Record<string, unknown>;
       if ('text_base' in patchInput) {
         if (typeof patchInput.text_base !== 'string' || typeof patchInput.text !== 'string') {
           return new Response('Invalid text edit base', { status: 400 });
@@ -1278,45 +1287,29 @@ export class Board extends DurableObject<Env> {
         !['type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId'].includes(key))) {
         return new Response('Invalid object', { status: 400 });
       }
-      if (expected) {
-        const expectedFields = Object.keys(expected);
-        if (expectedFields.length !== fields.length || expectedFields.some((field) => {
-          if (!fields.includes(field)) return true;
-          const actual = current![field as keyof BoardObject];
-          const wanted = expected[field];
-          return wanted !== (actual ?? null);
-        })) return new Response('Object changed after the operation', { status: 409 });
-      }
-      const merged: Record<string, unknown> = { ...current, ...patchInput };
-      delete merged.text_base;
-      for (const field of ['startId', 'endId', 'frameId'] as const) {
-        if (merged[field] === null) delete merged[field];
-      }
-      if (textBase !== undefined) {
-        const mergedText = mergeTextEdit(textBase, current!.text, merged.text as string);
-        if (mergedText === null) return new Response('Conflicting text edit', { status: 409 });
-        merged.text = mergedText;
-      }
-      input = merged;
     }
     if (!patch && input && typeof input === 'object' && 'text_base' in input) {
       return new Response('Text edit base is only valid on PATCH', { status: 400 });
     }
-    if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
-    let intent: CreateIntent | undefined;
-    if (idempotent) {
-      intent = {
-        actor,
-        input: JSON.stringify([
-          input.type, input.x, input.y, input.w, input.h, input.text,
-          input.startId, input.endId, input.frameId,
-        ]),
-      };
-      const previous = await this.ctx.storage.get<CreateIntent>(`intent:${id}`);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return new Response('Invalid object', { status: 400 });
+    }
+    if (!patch && !isObjectInput(input)) return new Response('Invalid object', { status: 400 });
+    const intent: ObjectIntent | undefined = intentId ? {
+      actor,
+      input: objectIntentInput(input as Record<string, unknown>, patch),
+      operation: patch ? 'edit' : 'create',
+      target: patch ? id : undefined,
+    } : undefined;
+    if (intent && intentId) {
+      const previous = await this.ctx.storage.get<ObjectIntent>(`intent:${intentId}`);
       if (previous) {
-        if (previous.actor !== intent.actor || previous.input !== intent.input) {
+        const previousOperation = previous.operation ?? 'create';
+        if (previous.actor !== intent.actor || previous.input !== intent.input ||
+          previousOperation !== intent.operation || previous.target !== intent.target) {
           return new Response('Idempotency key already used', { status: 409 });
         }
+        if (patch) return Response.json({ id });
         const original = this.doc.getMap<Y.Map<unknown>>('objects').get(id);
         if (!original) return new Response('Original object is unavailable', { status: 409 });
         if (recover && original.get('deleted') === true) {
@@ -1335,8 +1328,41 @@ export class Board extends DurableObject<Env> {
         }
         return Response.json({ id });
       }
-      if (this.doc.getMap('objects').has(id)) return new Response('Object ID already used', { status: 409 });
+      if (!patch && this.doc.getMap('objects').has(id)) {
+        return new Response('Object ID already used', { status: 409 });
+      }
     }
+    const current = patch ? readObjects(this.doc).find((object) => object.id === id) : undefined;
+    if (patch && !current) {
+      return recover
+        ? Response.json({
+          code: 'edit_target_unavailable',
+          message: 'The edit target was removed by a board restore.',
+        }, { status: 409 })
+        : new Response('Not found', { status: 404 });
+    }
+    if (patch) {
+      if (expected) {
+        const expectedFields = Object.keys(expected);
+        if (expectedFields.length !== fields.length || expectedFields.some((field) => {
+          if (!fields.includes(field)) return true;
+          const actual = current![field as keyof BoardObject];
+          return expected[field] !== (actual ?? null);
+        })) return new Response('Object changed after the operation', { status: 409 });
+      }
+      const merged: Record<string, unknown> = { ...current, ...patchInput };
+      delete merged.text_base;
+      for (const field of ['startId', 'endId', 'frameId'] as const) {
+        if (merged[field] === null) delete merged[field];
+      }
+      if (textBase !== undefined) {
+        const mergedText = mergeTextEdit(textBase, current!.text, patchInput!.text as string);
+        if (mergedText === null) return new Response('Conflicting text edit', { status: 409 });
+        merged.text = mergedText;
+      }
+      input = merged;
+    }
+    if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
     const candidate = new Y.Doc();
     Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
     candidate.transact(() => {
@@ -1406,7 +1432,7 @@ export class Board extends DurableObject<Env> {
       candidate.destroy();
       return new Response('Invalid connector or frame reference', { status: 400 });
     }
-    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ??
+    return (await this.commit(candidate, intent && intentId ? { [`intent:${intentId}`]: intent } : {})) ??
       Response.json(patch && fields.includes('text') ? { id, text: input.text } : { id });
   }
 
