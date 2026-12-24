@@ -7,6 +7,14 @@
     "EVAL_ENABLED": "false",
     "EVAL_SESSION_LIMIT": "50"
   },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mirro",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
   "ratelimits": [
     {
       "name": "EVAL_SESSION_RATE_LIMITER",

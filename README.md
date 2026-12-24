@@ -1,10 +1,10 @@
 # Mirro
 
 Mirro is an early prototype of a collaborative whiteboard. The current stage
-provides an evaluation-only board preview, object APIs, server-side role checks,
-pan and zoom, online object selection, movement and resizing, cursors, and live
-updates from a per-board Yjs document. Preview cursors show evaluation roles
-rather than user names.
+provides GitHub OAuth sessions, workspaces, private boards, server-authoritative
+board roles, revocable role-specific invitations, an evaluation preview,
+object APIs, server-side role checks, pan and zoom, online object selection,
+movement and resizing, cursors, and live updates from a per-board Yjs document.
 
 ## Run locally
 
@@ -12,6 +12,7 @@ Use Node.js and Chrome, then run:
 
 ```sh
 npm ci
+npm run db:migrate:local
 npm run dev:e2e
 ```
 
@@ -61,10 +62,38 @@ restore records, or total account storage.
 Run `npm run typecheck`, `npm test`, and `npm run test:e2e` to check the code.
 The browser tests use the locally installed Chrome.
 
+## GitHub sign-in and identity storage
+
+Normal accounts use GitHub OAuth and an HttpOnly, SameSite cookie containing an
+opaque session token. Tokens are stored only as SHA-256 hashes in D1. GitHub
+credentials are read server-side and are never sent to the browser.
+
+Create a GitHub OAuth app with its callback set to
+`<origin>/api/auth/github/callback`, create a D1 database, and replace the
+placeholder `database_id` in `wrangler.jsonc` with that database's ID. Run
+`npm run db:migrate:local` for local development or
+`npm run db:migrate:remote` for the explicitly selected remote database. For
+local OAuth, copy `.dev.vars.example` to `.dev.vars` and set
+`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `OAUTH_REDIRECT_URI`; the latter
+must exactly match the GitHub OAuth app callback. For deployment, configure the
+same names in the Worker environment and use the platform's secret mechanism
+for the client secret. No credentials are included in this repository. If any
+are absent, sign-in returns HTTP 503. Live GitHub login has not been claimed or
+verified.
+
+Board roles are stored and changed in the board Durable Object. D1 stores
+account, workspace, board-discovery, and limited membership records only; D1
+is not used as the permission authority. Owners can grant, change, or remove
+member roles. A board cannot lose its final owner. Invitation links grant only
+editor, commenter, or viewer access, expire, require sign-in, and can be
+revoked without removing members who already redeemed them. An invitation with
+a lower role never downgrades an existing member. Revoking a member closes
+their active board sockets and subsequent board requests are re-authorized.
+
 ## Current limitations
 
-This is not yet a production application. GitHub sign-in, workspaces, sharing,
-text editing, per-user undo and redo, connector attachments, frame grouping,
+This is not yet a production application. Live GitHub OAuth, text editing,
+per-user undo and redo, connector attachments, frame grouping,
 automatic history checkpoints, comments, and exports are not implemented.
 The preview can create all six basic object types offline, but cannot edit,
 move or resize existing objects offline.
