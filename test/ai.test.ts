@@ -3,7 +3,10 @@ import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { expect, it } from 'vitest';
 import * as Y from 'yjs';
 import worker, { processAiQueueMessage, type Env } from '../src/worker';
-import { buildPrompt, maxAiOutputBytes, parseAiResult } from '../src/worker/ai';
+import {
+  buildPrompt, buildSummaryMergePrompts, buildSummaryPrompts, maxAiInputBytes,
+  maxAiOutputBytes, parseAiResult, parsePartialSummary,
+} from '../src/worker/ai';
 
 type Session = {
   board_id: string;
@@ -23,17 +26,23 @@ function auth(token: string): Record<string, string> {
   return { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
 }
 
-function aiEnvironment(providerOutput: unknown) {
+function aiEnvironment(providerOutput: unknown | ((inputs: Record<string, unknown>) => unknown)) {
   const messages: Array<{ board_id: string; job_id: string }> = [];
+  const calls: Record<string, unknown>[] = [];
   const aiEnv: Env = {
     ...env,
     AI_MODEL: '@local/test-model',
     AI_QUEUE: {
       send: async (body: { board_id: string; job_id: string }) => { messages.push(body); },
     },
-    AI: { run: async () => providerOutput },
+    AI: {
+      run: async (_model, inputs) => {
+        calls.push(inputs);
+        return typeof providerOutput === 'function' ? providerOutput(inputs) : providerOutput;
+      },
+    },
   };
-  return { aiEnv, messages };
+  return { aiEnv, messages, calls };
 }
 
 async function createVersion(session: Session, name: string): Promise<string> {
@@ -516,6 +525,101 @@ it('bounds provider output by UTF-8 bytes and states the exact JSON contracts', 
   expect(buildPrompt('summary', objects, {
     operation: 'summary', prompt: 'Summary', consent: true,
   })).toContain('{"summary":"string","action_items":["string"]}');
+});
+
+it('chunks complete board and oversized-object input without exceeding the AI limit', () => {
+  const request = { operation: 'summary', prompt: 'Keep every detail', consent: true } as const;
+  const id = crypto.randomUUID();
+  const text = 'first😀\n'.concat('\u0000control'.repeat(11_000), 'last');
+  const prompts = buildSummaryPrompts([{
+    id, type: 'sticky', x: 1, y: 2, w: 180, h: 120, text,
+  }], request);
+
+  expect(prompts.length).toBeGreaterThan(1);
+  const parts = prompts.flatMap((prompt) => {
+    expect(new TextEncoder().encode(prompt).byteLength).toBeLessThanOrEqual(maxAiInputBytes);
+    return JSON.parse(prompt.slice(prompt.indexOf('Board fragments: ') + 'Board fragments: '.length)) as Array<{
+      id: string; text: string; fragment_index: number; fragment_count: number;
+    }>;
+  });
+  expect(parts.map((part) => part.id)).toEqual(parts.map(() => id));
+  expect(parts.map((part) => part.fragment_index)).toEqual(parts.map((_, index) => index + 1));
+  expect(new Set(parts.map((part) => part.fragment_count))).toEqual(new Set([parts.length]));
+  expect(parts.map((part) => part.text).join('')).toBe(text);
+
+  const partials = [
+    { summary: 'A'.repeat(3000), action_items: ['Act'] },
+    { summary: 'B'.repeat(3000), action_items: ['Next'] },
+  ];
+  const mergePrompts = buildSummaryMergePrompts(partials, request);
+  expect(mergePrompts).toHaveLength(1);
+  expect(new TextEncoder().encode(mergePrompts[0]).byteLength).toBeLessThanOrEqual(maxAiInputBytes);
+  expect(mergePrompts[0]).toContain('Preserve concrete actions');
+  expect(parsePartialSummary({
+    summary: '\u0000'.repeat(3000),
+    action_items: Array.from({ length: 10 }, () => '\u0000'.repeat(200)),
+  }))
+    .toBeNull();
+});
+
+it('summarizes every >64 KiB batch before merging and applying one result', async () => {
+  const current = await session();
+  const texts = Array.from({ length: 4 }, (_, index) => `${index}:`.concat('x'.repeat(30_000)));
+  for (const text of texts) await createSticky(current, text);
+  let partial = 0;
+  const { aiEnv, messages, calls } = aiEnvironment((inputs) => {
+    const content = String((inputs.messages as Array<{ content: string }>)[0].content);
+    if (content.includes('Partial summaries: ')) {
+      return { summary: 'Complete merged summary', action_items: ['Do one thing'] };
+    }
+    return { summary: `Covered batch ${++partial}`, action_items: [] };
+  });
+  const job = await startAi(current, {
+    operation: 'summary', prompt: 'Cover the complete board', consent: true,
+  }, aiEnv);
+
+  await processAiQueueMessage(aiEnv, messages[0]);
+
+  expect(partial).toBeGreaterThan(1);
+  expect(calls.length).toBe(partial + 1);
+  const initialPrompts = calls.slice(0, partial).map((call) =>
+    String((call.messages as Array<{ content: string }>)[0].content));
+  expect(initialPrompts.every((prompt) =>
+    new TextEncoder().encode(prompt).byteLength <= maxAiInputBytes)).toBe(true);
+  for (const text of texts) expect(initialPrompts.some((prompt) => prompt.includes(text))).toBe(true);
+  const objects = await listObjects(current);
+  expect(objects.objects.map((object) => object.text)).toEqual(
+    expect.arrayContaining(['Complete merged summary', 'Do one thing']),
+  );
+  expect(await undoAi(current, job.id, aiEnv)).toEqual({ id: job.id, status: 'undone', skipped: [] });
+});
+
+it('fails a chunked summary if any provider batch is invalid without applying omissions', async () => {
+  const current = await session();
+  for (let index = 0; index < 4; index++) {
+    await createSticky(current, `${index}:`.concat('y'.repeat(30_000)));
+  }
+  let call = 0;
+  const { aiEnv, messages } = aiEnvironment(() => {
+    call++;
+    return call === 2 ? { summary: 42 } : { summary: `Partial ${call}`, action_items: [] };
+  });
+  const job = await startAi(current, {
+    operation: 'summary', prompt: 'Cover everything', consent: true,
+  }, aiEnv);
+
+  await processAiQueueMessage(aiEnv, messages[0]);
+
+  const status = await worker.fetch(
+    new Request(`http://mirro.test/api/boards/${current.board_id}/ai/${job.id}`, {
+      headers: auth(current.viewer_token),
+    }),
+    aiEnv,
+  );
+  expect(await status.json()).toMatchObject({
+    state: 'failed', failure: { code: 'invalid_output' }, change_count: 0,
+  });
+  expect((await listObjects(current)).objects).toHaveLength(4);
 });
 
 it('queues clustering and applies one authoritative, undoable Yjs result', async () => {
