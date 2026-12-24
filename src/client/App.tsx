@@ -197,14 +197,18 @@ export function App() {
   const textEditingId = useRef<string | null>(null);
   const textDirty = useRef(false);
   const textBase = useRef('');
+  const textDraftRevision = useRef(0);
 
   useEffect(() => {
     const selected = objects.find((object) => object.id === selectedId);
     if (textEditingId.current !== selectedId) {
       textEditingId.current = selectedId;
       textDirty.current = false;
+      textDraftRevision.current++;
       setSelectedText(selected?.text ?? '');
     } else if (!textDirty.current) {
+      textDraftRevision.current++;
+      textBase.current = selected?.text ?? '';
       setSelectedText(selected?.text ?? '');
     }
   }, [objects, selectedId]);
@@ -612,7 +616,8 @@ export function App() {
   }
 
   async function commitObjectPatch(
-    id: string, patch: ObjectPatch, expected?: ObjectPatch, record = true, editBase?: string,
+    id: string, patch: ObjectPatch, expected?: ObjectPatch, record = true,
+    editBase?: string, draftRevision?: number,
   ) {
     const current = objects.find((object) => object.id === id);
     if (!current) return false;
@@ -662,8 +667,9 @@ export function App() {
           if (!('text' in result) || typeof result.text !== 'string') {
             throw new Error('Invalid object update acknowledgement');
           }
-          if (textEditingId.current === id) {
+          if (textEditingId.current === id && textDraftRevision.current === draftRevision) {
             textDirty.current = false;
+            textBase.current = result.text;
             setSelectedText(result.text);
           }
         }
@@ -953,12 +959,16 @@ export function App() {
                 {canEditObjects && savedIds.has(selectedObject.id) && (
                   <form className="form" onSubmit={(event) => {
                     event.preventDefault();
-                    void commitObjectPatch(selectedObject.id, { text: selectedText }, undefined, true, textBase.current);
+                    void commitObjectPatch(
+                      selectedObject.id, { text: selectedText }, undefined, true,
+                      textBase.current, textDraftRevision.current,
+                    );
                   }}>
                     <label>Selected object text
                       <input value={selectedText} onChange={(event) => {
                         if (!textDirty.current) textBase.current = selectedObject.text;
                         textDirty.current = true;
+                        textDraftRevision.current++;
                         setSelectedText(event.target.value);
                       }} />
                     </label>

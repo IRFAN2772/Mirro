@@ -1144,6 +1144,20 @@ test('a delayed text acknowledgement cannot replace another selection draft', as
   release();
   await expect(page.getByLabel('Selected object text')).toHaveValue('Second unsaved');
   await expect(page.getByRole('button', { name: 'Select First changed' })).toBeVisible();
+
+  let releaseSame!: () => void;
+  const sameGate = new Promise<void>((resolve) => { releaseSame = resolve; });
+  await page.route(`**${endpoint}/*`, async (route) => {
+    if (route.request().method() === 'PATCH') await sameGate;
+    await route.continue();
+  });
+  await page.getByRole('button', { name: 'Select First changed' }).click();
+  await page.getByLabel('Selected object text').fill('First pending');
+  await page.getByRole('button', { name: 'Save text' }).click();
+  await page.getByLabel('Selected object text').fill('First newer typing');
+  releaseSame();
+  await expect(page.getByLabel('Selected object text')).toHaveValue('First newer typing');
+  await expect(page.getByRole('button', { name: 'Select First pending' })).toBeVisible();
   await page.close();
 });
 
