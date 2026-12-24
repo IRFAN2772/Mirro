@@ -73,17 +73,19 @@ Browser edits use the object API; WebSockets deliver server document updates
 and ephemeral cursor presence. Object comments are stored in the board's
 Durable Object, bounded to 500 comments per board and 4 KiB per comment.
 Authenticated owners, editors, and commenters can add comments; viewers can
-read them but cannot write. The server rechecks the token's current board role
-for every request.
+read them but cannot write. Authors can mention another current board member
+using the member buttons; each distinct non-self mention creates one durable,
+in-app notification. Recipients can view unread notifications, open the linked
+object thread, and mark notifications read. Notification storage is bounded to
+2,000 records per board. The server rechecks the token's current board role for
+every request.
 
-Mention parsing, mention notifications, and unread state are not implemented.
-Evaluation access has one role token per board and exposes no member directory
-or stable human user identity, so resolving mentions and maintaining safe
-per-user unread state would require real identity and membership infrastructure.
-The approved architecture names D1 for comment and notification state, but no D1
-binding is available in this repository. This local vertical slice therefore
-stores comments in the same board Durable Object that authorizes the request;
-moving them to D1 requires an audited cross-store write and recovery design.
+The approved architecture names D1 for comment and notification state, but no
+D1 binding is available in this repository. This local vertical slice therefore
+stores comments, mentions, and notifications in the same board Durable Object
+that authorizes the request. It exposes only hashed board identity keys and
+roles as authenticated mention targets; raw bearer tokens are never exposed.
+Moving records to D1 requires an audited cross-store write and recovery design.
 
 The experimental AI facilitator can request clustering, diagrams and summaries
 through asynchronous jobs, and authorized editors can selectively undo results

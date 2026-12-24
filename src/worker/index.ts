@@ -1,8 +1,10 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
 import {
-  commentLimitError, isObjectInput, maxBoardComments, maxCommentBytes, maxContentRequestBytes,
-  maxNamedVersions, readObjects, versionLimitError, type BoardComment, type BoardObject, type ObjectInput,
+  commentLimitError, isObjectInput, maxBoardComments, maxBoardNotifications, maxCommentBytes,
+  maxContentRequestBytes, maxNamedVersions, mentionIds, notificationLimitError, readObjects,
+  versionLimitError, type BoardComment, type BoardMember, type BoardNotification, type BoardObject,
+  type BoardRole, type ObjectInput,
 } from '../shared/board';
 import {
   aiProvider, buildPrompt, maxAiInputBytes, parseAiResult, validateAiCreateInput,
@@ -19,7 +21,7 @@ export type Env = {
   EVAL_SESSION_RATE_LIMITER: RateLimit;
 };
 
-type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
+type Role = BoardRole;
 type CreateIntent = { actor: string; input: string };
 type Presence = { id: string; identity: string; role: Role; x?: number; y?: number };
 type Version = { id: string; name: string; created_at: number; state: Uint8Array };
@@ -307,18 +309,61 @@ export class Board extends DurableObject<Env> {
     if (url.pathname.startsWith('/ai')) {
       return this.handleAi(request, url, identity, role);
     }
+    if (url.pathname === '/members' && request.method === 'GET') {
+      return this.serialize(async () => {
+        if (!await this.ctx.storage.get<Role>(identity)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        return Response.json({ members: await this.listMembers() });
+      });
+    }
+    if (url.pathname === '/notifications' && request.method === 'GET') {
+      return this.serialize(async () => {
+        if (!await this.ctx.storage.get<Role>(identity)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        const notifications = await this.listRecords<BoardNotification>(`notification:${identity}:`);
+        return Response.json({
+          notifications: notifications.sort((a, b) =>
+            b.created_at - a.created_at || a.id.localeCompare(b.id)),
+        });
+      });
+    }
+    const notificationMatch = url.pathname.match(
+      /^\/notifications\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/read$/,
+    );
+    if (notificationMatch && request.method === 'POST') {
+      return this.serialize(async () => {
+        if (!await this.ctx.storage.get<Role>(identity)) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        const key = `notification:${identity}:${notificationMatch[1]}`;
+        const notification = await this.ctx.storage.get<BoardNotification>(key);
+        if (!notification) return new Response('Notification not found', { status: 404 });
+        if (notification.read_at === undefined) {
+          await this.ctx.storage.put(key, { ...notification, read_at: Date.now() });
+          return Response.json({ id: notification.id, read: true });
+        }
+        return Response.json({ id: notification.id, read: true });
+      });
+    }
     const commentMatch = url.pathname.match(
       /^\/objects\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/comments$/,
     );
     if (commentMatch && (request.method === 'GET' || request.method === 'POST')) {
-      if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
-        return new Response('Object not found', { status: 404 });
-      }
       if (request.method === 'GET') {
-        const comments = await this.listRecords<BoardComment>(`comment:${commentMatch[1]}:`);
-        return Response.json({
-          comments: comments.sort((a, b) =>
-            a.created_at - b.created_at || a.id.localeCompare(b.id)),
+        return this.serialize(async () => {
+          if (!await this.ctx.storage.get<Role>(identity)) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
+            return new Response('Object not found', { status: 404 });
+          }
+          const comments = await this.listRecords<BoardComment>(`comment:${commentMatch[1]}:`);
+          return Response.json({
+            comments: comments.sort((a, b) =>
+              a.created_at - b.created_at || a.id.localeCompare(b.id)),
+          });
         });
       }
       if (role === 'viewer') return new Response('Forbidden', { status: 403 });
@@ -347,8 +392,18 @@ export class Board extends DurableObject<Env> {
         if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
           return new Response('Object not found', { status: 404 });
         }
-        if ((await this.listRecords<BoardComment>('comment:')).length >= maxBoardComments) {
+        const mentioned = mentionIds(text).filter((id) => id !== identity);
+        const members = await this.listMembers();
+        if (mentioned.some((id) => !members.some((member) => member.id === id))) {
+          return new Response('Comment mentions an unknown board member', { status: 400 });
+        }
+        const commentCount = (await this.listRecords<BoardComment>('comment:')).length;
+        if (commentCount >= maxBoardComments) {
           return new Response(commentLimitError, { status: 507 });
+        }
+        const notificationCount = (await this.listRecords<BoardNotification>('notification:')).length;
+        if (notificationCount + mentioned.length > maxBoardNotifications) {
+          return new Response(notificationLimitError, { status: 507 });
         }
         const comment: BoardComment = {
           id: crypto.randomUUID(),
@@ -358,7 +413,22 @@ export class Board extends DurableObject<Env> {
           author_role: currentRole,
           created_at: Date.now(),
         };
-        await this.ctx.storage.put(`comment:${comment.object_id}:${comment.id}`, comment);
+        const records: Record<string, BoardComment | BoardNotification> = {
+          [`comment:${comment.object_id}:${comment.id}`]: comment,
+        };
+        for (const recipient of mentioned) {
+          const id = crypto.randomUUID();
+          records[`notification:${recipient}:${id}`] = {
+            id,
+            recipient_id: recipient,
+            actor_id: identity,
+            actor_role: currentRole,
+            object_id: comment.object_id,
+            comment_id: comment.id,
+            created_at: comment.created_at,
+          };
+        }
+        await this.ctx.storage.put(records);
         return Response.json(comment, { status: 201 });
       });
     }
@@ -910,6 +980,26 @@ export class Board extends DurableObject<Env> {
     }
   }
 
+  private async listMembers(): Promise<BoardMember[]> {
+    const members: BoardMember[] = [];
+    let startAfter: string | undefined;
+    while (true) {
+      const batch = await this.ctx.storage.list<Role>({
+        prefix: 'token:', limit: 1000, ...(startAfter ? { startAfter } : {}),
+      });
+      for (const [id, role] of batch) {
+        if (role !== 'owner' && role !== 'editor' && role !== 'commenter' && role !== 'viewer') {
+          throw new Error('Invalid stored board role');
+        }
+        members.push({ id, role });
+      }
+      if (batch.size < 1000) {
+        return members.sort((a, b) => a.role.localeCompare(b.role) || a.id.localeCompare(b.id));
+      }
+      startAfter = Array.from(batch.keys()).at(-1);
+    }
+  }
+
   private async listVersions(limit = Infinity): Promise<Omit<Version, 'state'>[]> {
     const versions: Omit<Version, 'state'>[] = [];
     let startAfter: string | undefined;
@@ -1306,7 +1396,7 @@ export default {
         headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
       });
     }
-    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|objects(?:\/[a-f0-9-]{36}(?:\/comments)?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
+    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|members|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/comments)?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
     if (match) {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
       const id = boardId(env.BOARDS, match[1]);

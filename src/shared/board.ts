@@ -5,8 +5,14 @@ export const maxContentRequestBytes = 256 * 1024;
 export const maxNamedVersions = 10;
 export const maxCommentBytes = 4 * 1024;
 export const maxBoardComments = 500;
+export const maxBoardNotifications = 2_000;
 export const versionLimitError = `Board has reached the ${maxNamedVersions}-version limit`;
 export const commentLimitError = `Board has reached the ${maxBoardComments}-comment limit`;
+export const notificationLimitError =
+  `Board has reached the ${maxBoardNotifications}-notification limit`;
+
+export type BoardRole = 'owner' | 'editor' | 'commenter' | 'viewer';
+export type BoardMember = { id: string; role: BoardRole };
 
 export type BoardObject = {
   id: string;
@@ -29,6 +35,29 @@ export type BoardComment = {
   created_at: number;
 };
 
+export type BoardNotification = {
+  id: string;
+  recipient_id: string;
+  actor_id: string;
+  actor_role: 'owner' | 'editor' | 'commenter';
+  object_id: string;
+  comment_id: string;
+  created_at: number;
+  read_at?: number;
+};
+
+export function mentionIds(text: string): string[] {
+  return [...new Set(Array.from(text.matchAll(/@token:([a-f0-9]{64})\b/g), (match) =>
+    `token:${match[1]}`))];
+}
+
+export function isBoardMember(value: unknown): value is BoardMember {
+  return !!value && typeof value === 'object' &&
+    'id' in value && typeof value.id === 'string' &&
+    'role' in value && (value.role === 'owner' || value.role === 'editor' ||
+      value.role === 'commenter' || value.role === 'viewer');
+}
+
 export function isBoardComment(value: unknown): value is BoardComment {
   return !!value && typeof value === 'object' &&
     'id' in value && typeof value.id === 'string' &&
@@ -38,6 +67,19 @@ export function isBoardComment(value: unknown): value is BoardComment {
     'author_role' in value &&
     (value.author_role === 'owner' || value.author_role === 'editor' || value.author_role === 'commenter') &&
     'created_at' in value && typeof value.created_at === 'number' && Number.isFinite(value.created_at);
+}
+
+export function isBoardNotification(value: unknown): value is BoardNotification {
+  return !!value && typeof value === 'object' &&
+    'id' in value && typeof value.id === 'string' &&
+    'recipient_id' in value && typeof value.recipient_id === 'string' &&
+    'actor_id' in value && typeof value.actor_id === 'string' &&
+    'actor_role' in value &&
+    (value.actor_role === 'owner' || value.actor_role === 'editor' || value.actor_role === 'commenter') &&
+    'object_id' in value && typeof value.object_id === 'string' &&
+    'comment_id' in value && typeof value.comment_id === 'string' &&
+    'created_at' in value && typeof value.created_at === 'number' && Number.isFinite(value.created_at) &&
+    (!('read_at' in value) || (typeof value.read_at === 'number' && Number.isFinite(value.read_at)));
 }
 
 export function isObjectInput(value: unknown): value is ObjectInput {

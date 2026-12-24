@@ -1,7 +1,10 @@
 import { env, exports } from 'cloudflare:workers';
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { expect, it } from 'vitest';
-import { commentLimitError, maxBoardComments, type BoardComment } from '../src/shared/board';
+import {
+  commentLimitError, maxBoardComments, type BoardComment, type BoardMember,
+  type BoardNotification,
+} from '../src/shared/board';
 
 type Session = {
   board_id: string;
@@ -146,6 +149,140 @@ it('retains a comment while its object is hidden by a restore', async () => {
   })).status).toBe(200);
   const restored = await exports.default.fetch(endpoint, { headers });
   expect(await restored.json()).toEqual({ comments: [comment] });
+});
+
+it('creates one notification for a successful distinct mention and none for self or duplicates', async () => {
+  const session = await createSession();
+  const objectId = await createObject(session);
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}`;
+  const membersResponse = await exports.default.fetch(`${endpoint}/members`, {
+    headers: { authorization: `Bearer ${session.commenter_token}` },
+  });
+  const { members } = await membersResponse.json<{ members: BoardMember[] }>();
+  const commenter = members.find((member) => member.role === 'commenter');
+  const viewer = members.find((member) => member.role === 'viewer');
+  if (!commenter || !viewer) throw new Error('Missing evaluation members');
+
+  const created = await exports.default.fetch(commentEndpoint(session, objectId), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.commenter_token}` },
+    body: JSON.stringify({
+      text: `@${commenter.id} do not notify me; @${viewer.id} and again @${viewer.id}`,
+    }),
+  });
+  expect(created.status).toBe(201);
+  const comment = await created.json<BoardComment>();
+  const viewerInbox = await exports.default.fetch(`${endpoint}/notifications`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  const viewerNotifications = (await viewerInbox.json<{ notifications: BoardNotification[] }>()).notifications;
+  expect(viewerNotifications).toHaveLength(1);
+  expect(viewerNotifications[0]).toMatchObject({
+    recipient_id: viewer.id,
+    actor_id: commenter.id,
+    object_id: objectId,
+    comment_id: comment.id,
+  });
+  const commenterInbox = await exports.default.fetch(`${endpoint}/notifications`, {
+    headers: { authorization: `Bearer ${session.commenter_token}` },
+  });
+  expect(await commenterInbox.json()).toEqual({ notifications: [] });
+
+  const unknown = await exports.default.fetch(commentEndpoint(session, objectId), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.commenter_token}` },
+    body: JSON.stringify({ text: `@token:${'f'.repeat(64)}` }),
+  });
+  expect(unknown.status).toBe(400);
+});
+
+it('lets a recipient mark a notification read and keeps read state across wake-up', async () => {
+  const session = await createSession();
+  const objectId = await createObject(session);
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const members = (await (await exports.default.fetch(`${root}/members`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  })).json<{ members: BoardMember[] }>()).members;
+  const viewer = members.find((member) => member.role === 'viewer');
+  if (!viewer) throw new Error('Missing viewer');
+  const created = await exports.default.fetch(commentEndpoint(session, objectId), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    body: JSON.stringify({ text: `Please review @${viewer.id}` }),
+  });
+  await created.json();
+  const inbox = await exports.default.fetch(`${root}/notifications`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  const [notification] = (await inbox.json<{ notifications: BoardNotification[] }>()).notifications;
+  if (!notification) throw new Error('Missing notification');
+  expect(notification.read_at).toBeUndefined();
+  const foreignRead = await exports.default.fetch(
+    `${root}/notifications/${notification.id}/read`,
+    { method: 'POST', headers: { authorization: `Bearer ${session.owner_token}` } },
+  );
+  expect(foreignRead.status).toBe(404);
+  await foreignRead.body?.cancel();
+
+  const marked = await exports.default.fetch(
+    `${root}/notifications/${notification.id}/read`,
+    { method: 'POST', headers: { authorization: `Bearer ${session.viewer_token}` } },
+  );
+  expect(await marked.json()).toEqual({ id: notification.id, read: true });
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await evictDurableObject(board);
+  const persisted = await exports.default.fetch(`${root}/notifications`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  const [read] = (await persisted.json<{ notifications: BoardNotification[] }>()).notifications;
+  expect(read.id).toBe(notification.id);
+  expect(read.read_at).toEqual(expect.any(Number));
+}, 30_000);
+
+it('serializes a thread read with a concurrent object hide', async () => {
+  const session = await createSession();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.owner_token}` };
+  const empty = await exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'Empty' }),
+  });
+  const emptyId = (await empty.json<{ id: string }>()).id;
+  const objectId = await createObject(session);
+  const endpoint = commentEndpoint(session, objectId);
+  await exports.default.fetch(endpoint, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Visible first' }),
+  });
+
+  let release!: () => void;
+  let listStarted!: () => void;
+  const started = new Promise<void>((resolve) => { listStarted = resolve; });
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await runInDurableObject(board, (_instance, state) => {
+    const list = state.storage.list;
+    Object.defineProperty(state.storage, 'list', {
+      configurable: true,
+      value: async (...args: Parameters<typeof list>) => {
+        if (args[0] && typeof args[0] === 'object' && args[0].prefix === `comment:${objectId}:`) {
+          Object.defineProperty(state.storage, 'list', { configurable: true, value: list });
+          listStarted();
+          await blocked;
+        }
+        return list.apply(state.storage, args);
+      },
+    });
+  });
+  const read = exports.default.fetch(endpoint, { headers });
+  await started;
+  let restored = false;
+  const restore = exports.default.fetch(`${root}/versions/${emptyId}/restore`, {
+    method: 'POST', headers,
+  }).then((response) => { restored = true; return response; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(restored).toBe(false);
+  release();
+  expect((await read).status).toBe(200);
+  expect((await restore).status).toBe(200);
 });
 
 it('persists comments and enforces the board-wide comment limit', async () => {

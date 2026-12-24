@@ -3,8 +3,9 @@ import type Konva from 'konva';
 import { Ellipse, Group, Layer, Line, Rect, Stage, Text, Transformer } from 'react-konva';
 import * as Y from 'yjs';
 import {
-  commentLimitError, isBoardComment, maxCommentBytes, maxContentRequestBytes, objectTypes,
-  readObjects, versionLimitError, type BoardComment, type BoardObject,
+  commentLimitError, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
+  maxContentRequestBytes, notificationLimitError, objectTypes, readObjects, versionLimitError,
+  type BoardComment, type BoardMember, type BoardNotification, type BoardObject,
 } from '../shared/board';
 import AiPanel from './AiPanel';
 import { openBoardCache } from './board-cache';
@@ -40,6 +41,34 @@ async function fetchComments(
     throw new Error('Invalid comment thread');
   }
   return value.comments;
+}
+
+async function fetchMembers(session: Session, signal?: AbortSignal): Promise<BoardMember[]> {
+  const response = await fetch(`/api/boards/${session.board}/members`, {
+    headers: { 'x-mirro-identity': session.userId }, signal,
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const value: unknown = await response.json();
+  if (!value || typeof value !== 'object' || !('members' in value) ||
+    !Array.isArray(value.members) || !value.members.every(isBoardMember)) {
+    throw new Error('Invalid board members');
+  }
+  return value.members;
+}
+
+async function fetchNotifications(
+  session: Session, signal?: AbortSignal,
+): Promise<BoardNotification[]> {
+  const response = await fetch(`/api/boards/${session.board}/notifications`, {
+    headers: { 'x-mirro-identity': session.userId }, signal,
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const value: unknown = await response.json();
+  if (!value || typeof value !== 'object' || !('notifications' in value) ||
+    !Array.isArray(value.notifications) || !value.notifications.every(isBoardNotification)) {
+    throw new Error('Invalid notifications');
+  }
+  return value.notifications;
 }
 
 function isVersion(value: unknown): value is Version {
@@ -190,6 +219,9 @@ export function App() {
   const [commentText, setCommentText] = useState('');
   const [commentsBusy, setCommentsBusy] = useState(false);
   const [commentsError, setCommentsError] = useState('');
+  const [members, setMembers] = useState<BoardMember[]>([]);
+  const [notifications, setNotifications] = useState<BoardNotification[]>([]);
+  const [notificationsError, setNotificationsError] = useState('');
   const [interacting, setInteracting] = useState(false);
   const [pendingGeometry, setPendingGeometry] = useState<GeometryChange | null>(null);
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
@@ -544,6 +576,40 @@ export function App() {
   }, [session, status]);
 
   useEffect(() => {
+    if (!session || status !== 'Connected') {
+      setMembers([]);
+      setNotifications([]);
+      setNotificationsError('');
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    const refresh = async () => {
+      try {
+        const [nextMembers, nextNotifications] = await Promise.all([
+          fetchMembers(session, controller.signal),
+          fetchNotifications(session, controller.signal),
+        ]);
+        if (!active) return;
+        setMembers(nextMembers);
+        setNotifications(nextNotifications);
+        setNotificationsError('');
+      } catch (cause) {
+        if (!active || controller.signal.aborted) return;
+        console.error('Unable to load board notifications', cause);
+        setNotificationsError('Unable to load notifications. Refresh to retry.');
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 10_000);
+    return () => {
+      active = false;
+      controller.abort();
+      window.clearInterval(interval);
+    };
+  }, [session, status]);
+
+  useEffect(() => {
     setCommentText('');
     if (!session || !selectedConfirmedId) {
       setComments([]);
@@ -842,9 +908,12 @@ export function App() {
         setCommentsError('Comment exceeds 4 KiB. Shorten it and try again.');
         return;
       }
-      if (response.status === 507 && await response.text() === commentLimitError) {
-        setCommentsError(commentLimitError);
-        return;
+      if (response.status === 507) {
+        const message = await response.text();
+        if (message === commentLimitError || message === notificationLimitError) {
+          setCommentsError(message);
+          return;
+        }
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const value: unknown = await response.json();
@@ -857,6 +926,43 @@ export function App() {
       setCommentsError('Could not confirm the comment. Refresh the thread before retrying.');
     } finally {
       setCommentsBusy(false);
+    }
+  }
+
+  async function refreshNotifications() {
+    if (!session) return;
+    try {
+      setNotifications(await fetchNotifications(session));
+      setNotificationsError('');
+    } catch (cause) {
+      console.error('Unable to refresh notifications', cause);
+      setNotificationsError('Unable to refresh notifications.');
+    }
+  }
+
+  async function readNotification(notification: BoardNotification, openThread: boolean) {
+    if (!session) return;
+    try {
+      const response = await fetch(
+        `/api/boards/${session.board}/notifications/${notification.id}/read`,
+        {
+          method: 'POST',
+          headers: { 'x-mirro-identity': session.userId },
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      setNotifications((current) => current.map((item) =>
+        item.id === notification.id ? { ...item, read_at: Date.now() } : item));
+      if (openThread) {
+        if (objects.some((object) => object.id === notification.object_id)) {
+          setSelectedId(notification.object_id);
+        } else {
+          setError('The mentioned object is currently hidden or deleted.');
+        }
+      }
+    } catch (cause) {
+      console.error('Unable to mark notification as read', cause);
+      setNotificationsError('Unable to mark the notification as read.');
     }
   }
 
@@ -944,6 +1050,29 @@ export function App() {
                 </li>
               ))}
             </ul>
+            <section className="notifications" aria-label="Notifications">
+              <h2>Unread notifications <span>{notifications.filter((item) =>
+                item.read_at === undefined).length}</span></h2>
+              <ul className="notification-list">
+                {notifications.filter((item) => item.read_at === undefined).map((notification) => (
+                  <li key={notification.id}>
+                    <p>{notification.actor_role} mentioned you on an object.</p>
+                    <div className="notification-actions">
+                      <button type="button" onClick={() => void readNotification(notification, true)}>
+                        Open thread
+                      </button>
+                      <button type="button" onClick={() => void readNotification(notification, false)}>
+                        Mark read
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              {!notifications.some((item) => item.read_at === undefined) && <p>No unread notifications.</p>}
+              <button type="button" onClick={() => void refreshNotifications()}
+                disabled={status !== 'Connected'}>Refresh notifications</button>
+              {notificationsError && <p className="error" aria-live="polite">{notificationsError}</p>}
+            </section>
             {selectedObject && selectedGeometry && (
               <p className="selection" role="status">
                 <span>Selected: {selectedObject.text || `Untitled ${selectedObject.type}`}</span>
@@ -968,6 +1097,17 @@ export function App() {
                 {!comments.length && !commentsBusy && <p>No comments yet.</p>}
                 {session.role !== 'viewer' ? (
                   <form className="form" onSubmit={addComment}>
+                    <div className="mention-targets" aria-label="Mention board members">
+                      {members.filter((member) => member.id !== session.userId).map((member) => (
+                        <button
+                          key={member.id}
+                          type="button"
+                          title={member.id}
+                          onClick={() => setCommentText((current) =>
+                            `${current}${current && !current.endsWith(' ') ? ' ' : ''}@${member.id} `)}
+                        >Mention {member.role}</button>
+                      ))}
+                    </div>
                     <label>
                       Comment
                       <input
