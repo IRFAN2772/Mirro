@@ -109,6 +109,82 @@ it('lets an editor update an existing object', async () => {
   });
 });
 
+it('merges disjoint browser text edits against their shared base', { timeout: 30_000 }, async () => {
+  const session = await (await exports.default.fetch(
+    'http://mirro.test/api/eval/session', { method: 'POST' },
+  )).json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const created = await exports.default.fetch(endpoint, {
+    method: 'POST', headers,
+    body: JSON.stringify({ type: 'text', x: 0, y: 0, w: 200, h: 100, text: 'hello world' }),
+  });
+  const { id } = await created.json<{ id: string }>();
+  const first = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers,
+    body: JSON.stringify({ text: 'hello brave world', text_base: 'hello world' }),
+  });
+  expect(first.ok).toBe(true);
+  const second = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers,
+    body: JSON.stringify({ text: 'hello world!', text_base: 'hello world' }),
+  });
+  expect(second.ok).toBe(true);
+  const list = await exports.default.fetch(endpoint, { headers });
+  const result = await list.json<{ objects: { text: string }[] }>();
+  expect(result.objects[0].text).toBe('hello brave world!');
+});
+
+it('rejects an overlapping browser text edit without changing the text', { timeout: 30_000 }, async () => {
+  const session = await (await exports.default.fetch(
+    'http://mirro.test/api/eval/session', { method: 'POST' },
+  )).json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const created = await exports.default.fetch(endpoint, {
+    method: 'POST', headers,
+    body: JSON.stringify({ type: 'text', x: 0, y: 0, w: 200, h: 100, text: 'hello world' }),
+  });
+  const { id } = await created.json<{ id: string }>();
+  const first = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers,
+    body: JSON.stringify({ text: 'hello there', text_base: 'hello world' }),
+  });
+  expect(first.ok).toBe(true);
+  const conflict = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers,
+    body: JSON.stringify({ text: 'hello team', text_base: 'hello world' }),
+  });
+  expect(conflict.status).toBe(409);
+  expect(await conflict.text()).toBe('Conflicting text edit');
+  const list = await exports.default.fetch(endpoint, { headers });
+  const result = await list.json<{ objects: { text: string }[] }>();
+  expect(result.objects[0].text).toBe('hello there');
+});
+
+it('keeps emoji code points intact when computing collaborative text edits', { timeout: 30_000 }, async () => {
+  const session = await (await exports.default.fetch(
+    'http://mirro.test/api/eval/session', { method: 'POST' },
+  )).json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const created = await exports.default.fetch(endpoint, {
+    method: 'POST', headers,
+    body: JSON.stringify({ type: 'text', x: 0, y: 0, w: 200, h: 100, text: '😀!' }),
+  });
+  const { id } = await created.json<{ id: string }>();
+  const changed = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers,
+    body: JSON.stringify({ text: '😃!', text_base: '😀!' }),
+  });
+  expect(changed.ok).toBe(true);
+  const list = await exports.default.fetch(endpoint, { headers });
+  const result = await list.json<{ objects: { text: string }[] }>();
+  expect(result.objects[0].text).toBe('😃!');
+  expect(changed.status).toBe(200);
+  expect(await changed.json<{ text: string }>()).toEqual({ id, text: '😃!' });
+});
+
 it('preserves an offline width edit when the server patches only text', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
   const session = await response.json<{ board_id: string; editor_token: string }>();

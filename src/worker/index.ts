@@ -134,6 +134,76 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   const text = new Y.Text();
   object.set('text', text);
   text.insert(0, input.text);
+  if (input.startId) object.set('startId', input.startId);
+  if (input.endId) object.set('endId', input.endId);
+  if (input.frameId) object.set('frameId', input.frameId);
+}
+
+function hasValidReferences(doc: Y.Doc): boolean {
+  const objects = readObjects(doc);
+  const byId = new Map(objects.map((object) => [object.id, object]));
+  for (const object of objects) {
+    for (const id of [object.startId, object.endId]) {
+      if (id && (id === object.id || !byId.has(id) || object.type !== 'connector')) return false;
+    }
+    if (!object.frameId) continue;
+    const frame = byId.get(object.frameId);
+    if (frame?.type !== 'frame' || object.frameId === object.id) return false;
+    const visited = new Set([object.id]);
+    let next: BoardObject | undefined = frame;
+    while (next) {
+      if (visited.has(next.id)) return false;
+      visited.add(next.id);
+      next = next.frameId ? byId.get(next.frameId) : undefined;
+    }
+  }
+  return true;
+}
+
+type TextChange = { start: number; end: number; insert: string };
+
+function textChange(base: string, next: string): TextChange {
+  const basePoints = Array.from(base);
+  const nextPoints = Array.from(next);
+  let startPoint = 0;
+  while (startPoint < basePoints.length && startPoint < nextPoints.length &&
+    basePoints[startPoint] === nextPoints[startPoint]) startPoint++;
+  let endPoint = basePoints.length;
+  let nextEndPoint = nextPoints.length;
+  while (endPoint > startPoint && nextEndPoint > startPoint &&
+    basePoints[endPoint - 1] === nextPoints[nextEndPoint - 1]) {
+    endPoint--;
+    nextEndPoint--;
+  }
+  return {
+    start: basePoints.slice(0, startPoint).join('').length,
+    end: basePoints.slice(0, endPoint).join('').length,
+    insert: nextPoints.slice(startPoint, nextEndPoint).join(''),
+  };
+}
+
+function changesConflict(left: TextChange, right: TextChange): boolean {
+  if (left.start === left.end && right.start === right.end) return left.start === right.start;
+  if (left.start === left.end) return left.start >= right.start && left.start <= right.end;
+  if (right.start === right.end) return right.start >= left.start && right.start <= left.end;
+  return left.start < right.end && right.start < left.end;
+}
+
+function mergeTextEdit(base: string, current: string, requested: string): string | null {
+  if (current === requested) return current;
+  const currentChange = textChange(base, current);
+  const requestedChange = textChange(base, requested);
+  if (currentChange.start === currentChange.end && currentChange.insert === '') return requested;
+  if (requestedChange.start === requestedChange.end && requestedChange.insert === '') return current;
+  if (changesConflict(currentChange, requestedChange)) return null;
+  const changes = [currentChange, requestedChange].sort((a, b) => a.start - b.start);
+  let index = 0;
+  let result = '';
+  for (const change of changes) {
+    result += base.slice(index, change.start) + change.insert;
+    index = change.end;
+  }
+  return result + base.slice(index);
 }
 
 class InvalidRevisionMetadata extends Error {}
@@ -453,8 +523,21 @@ export class Board extends DurableObject<Env> {
       throw error;
     }
     const id = objectMatch ? objectMatch[1] : intent ?? crypto.randomUUID();
+    let expected: Record<string, unknown> | undefined;
+    const expectedHeader = request.headers.get('x-mirro-expected');
+    if (expectedHeader) {
+      try {
+        expected = JSON.parse(expectedHeader);
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid object precondition', { status: 400 });
+        throw error;
+      }
+      if (!expected || typeof expected !== 'object' || Array.isArray(expected)) {
+        return new Response('Invalid object precondition', { status: 400 });
+      }
+    }
     return this.serialize(() => this.mutate(
-      id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true',
+      id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true', expected,
     ));
   }
 
@@ -1169,28 +1252,66 @@ export class Board extends DurableObject<Env> {
 
   private async mutate(
     id: string, patch: boolean, input: unknown, actor: string, idempotent: boolean, recover: boolean,
+    expected?: Record<string, unknown>,
   ): Promise<Response> {
     const currentRole = await this.ctx.storage.get<Role>(actor);
     if (currentRole !== 'owner' && currentRole !== 'editor') {
       return new Response('Forbidden', { status: 403 });
     }
-    const current = patch && readObjects(this.doc).find((object) => object.id === id);
+    const current = patch ? readObjects(this.doc).find((object) => object.id === id) : undefined;
     if (patch && !current) return new Response('Not found', { status: 404 });
     let fields: string[] = [];
+    let textBase: string | undefined;
     if (patch) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) {
         return new Response('Invalid object', { status: 400 });
       }
-      fields = Object.keys(input);
-      if (!fields.length || fields.some((key) => !['type', 'x', 'y', 'w', 'h', 'text'].includes(key))) {
+      const patchInput = input as Record<string, unknown>;
+      if ('text_base' in patchInput) {
+        if (typeof patchInput.text_base !== 'string' || typeof patchInput.text !== 'string') {
+          return new Response('Invalid text edit base', { status: 400 });
+        }
+        textBase = patchInput.text_base;
+      }
+      fields = Object.keys(patchInput).filter((key) => key !== 'text_base');
+      if (!fields.length || fields.some((key) =>
+        !['type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId'].includes(key))) {
         return new Response('Invalid object', { status: 400 });
       }
-      input = { ...current, ...input };
+      if (expected) {
+        const expectedFields = Object.keys(expected);
+        if (expectedFields.length !== fields.length || expectedFields.some((field) => {
+          if (!fields.includes(field)) return true;
+          const actual = current![field as keyof BoardObject];
+          const wanted = expected[field];
+          return wanted !== (actual ?? null);
+        })) return new Response('Object changed after the operation', { status: 409 });
+      }
+      const merged: Record<string, unknown> = { ...current, ...patchInput };
+      delete merged.text_base;
+      for (const field of ['startId', 'endId', 'frameId'] as const) {
+        if (merged[field] === null) delete merged[field];
+      }
+      if (textBase !== undefined) {
+        const mergedText = mergeTextEdit(textBase, current!.text, merged.text as string);
+        if (mergedText === null) return new Response('Conflicting text edit', { status: 409 });
+        merged.text = mergedText;
+      }
+      input = merged;
+    }
+    if (!patch && input && typeof input === 'object' && 'text_base' in input) {
+      return new Response('Text edit base is only valid on PATCH', { status: 400 });
     }
     if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
     let intent: CreateIntent | undefined;
     if (idempotent) {
-      intent = { actor, input: JSON.stringify([input.type, input.x, input.y, input.w, input.h, input.text]) };
+      intent = {
+        actor,
+        input: JSON.stringify([
+          input.type, input.x, input.y, input.w, input.h, input.text,
+          input.startId, input.endId, input.frameId,
+        ]),
+      };
       const previous = await this.ctx.storage.get<CreateIntent>(`intent:${id}`);
       if (previous) {
         if (previous.actor !== intent.actor || previous.input !== intent.input) {
@@ -1244,14 +1365,49 @@ export class Board extends DurableObject<Env> {
       if (fields.includes('text')) {
         const text = object.get('text');
         if (!(text instanceof Y.Text)) throw new Error('Invalid stored board text');
-        if (text.toString() !== input.text) {
-          text.delete(0, text.length);
-          text.insert(0, input.text);
+        const stored = text.toString();
+        if (stored !== input.text) {
+          const change = textChange(stored, input.text);
+          text.delete(change.start, change.end - change.start);
+          if (change.insert) text.insert(change.start, change.insert);
           markObjectChanged(object, 'text');
         }
       }
+      for (const field of ['startId', 'endId', 'frameId'] as const) {
+        if (!fields.includes(field)) continue;
+        if (input[field] === null || input[field] === undefined) object.delete(field);
+        else object.set(field, input[field]);
+      }
+      if ((fields.includes('x') || fields.includes('y')) && input.type === 'frame') {
+        const dx = input.x - current!.x;
+        const dy = input.y - current!.y;
+        if (dx || dy) {
+          const queue = [id];
+          const objects = candidate.getMap<Y.Map<unknown>>('objects');
+          while (queue.length) {
+            const parent = queue.shift()!;
+            for (const [childId, child] of objects) {
+              if (child.get('frameId') !== parent) continue;
+              const position = child.get('position');
+              if (!position || typeof position !== 'object' ||
+                !('x' in position) || !('y' in position) ||
+                typeof position.x !== 'number' || typeof position.y !== 'number') {
+                throw new Error('Invalid stored board position');
+              }
+              child.set('position', { x: position.x + dx, y: position.y + dy });
+              markObjectChanged(child, 'position');
+              queue.push(childId);
+            }
+          }
+        }
+      }
     });
-    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ?? Response.json({ id });
+    if (!hasValidReferences(candidate)) {
+      candidate.destroy();
+      return new Response('Invalid connector or frame reference', { status: 400 });
+    }
+    return (await this.commit(candidate, intent ? { [`intent:${id}`]: intent } : {})) ??
+      Response.json(patch && fields.includes('text') ? { id, text: input.text } : { id });
   }
 
   private async commit(candidate: Y.Doc, records: Record<string, unknown>): Promise<Response | null> {

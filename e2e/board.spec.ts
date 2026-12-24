@@ -1,4 +1,9 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+
+async function openEvaluationAccess(page: Page, url = '/') {
+  await page.goto(url);
+  await page.getByText('Evaluation access', { exact: true }).click();
+}
 
 test('evaluator and browser edits appear live for another viewer', async ({ browser, request }) => {
   const response = await request.post('/api/eval/session');
@@ -8,7 +13,7 @@ test('evaluator and browser edits appear live for another viewer', async ({ brow
   const viewer = await browser.newPage();
 
   for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -36,7 +41,7 @@ test('six browser sessions see concurrent editor additions', async ({ browser, r
   const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
   const pages = await Promise.all(Array.from({ length: 6 }, () => browser.newPage()));
   await Promise.all(pages.map(async (page, index) => {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(index % 2 ? session.editor_token : session.owner_token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -57,7 +62,7 @@ test('a disconnected browser reconnects and catches up on missed edits', async (
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -82,7 +87,7 @@ test('a sticky created offline stays pending and reaches another viewer after re
   const editor = await browser.newPage();
   const viewer = await browser.newPage();
   for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -107,7 +112,7 @@ test('offline changes and the cached board survive a refresh before syncing', as
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const editor = await browser.newPage();
-  await editor.goto('/');
+  await openEvaluationAccess(editor);
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
@@ -144,7 +149,7 @@ test('pending changes stay isolated when the signed-in identity changes', async 
   const editor = await context.newPage();
   const viewer = await context.newPage();
   for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
-    await page.goto('http://127.0.0.1:8787');
+    await openEvaluationAccess(page, 'http://127.0.0.1:8787');
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -172,7 +177,7 @@ test('a lost acknowledgement retries without duplicating a committed sticky', as
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const editor = await browser.newPage();
-  await editor.goto('/');
+  await openEvaluationAccess(editor);
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
@@ -204,7 +209,7 @@ test('a malformed success response does not discard a pending sticky', async ({ 
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const editor = await browser.newPage();
-  await editor.goto('/');
+  await openEvaluationAccess(editor);
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
@@ -241,7 +246,7 @@ test('a user can zoom and pan the canvas without changing board objects', async 
   });
   expect(create.ok()).toBe(true);
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -278,7 +283,7 @@ test('collaborators see live cursors that disappear when a user leaves', async (
   const editor = await browser.newPage();
   const viewer = await browser.newPage();
   for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -299,7 +304,7 @@ test('an editor can create different object types while offline', async ({ brows
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -327,7 +332,7 @@ test('a local storage failure keeps the unsaved text visible', async ({ browser,
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -351,7 +356,7 @@ test('an oversized offline object stays in the input instead of entering the syn
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -382,7 +387,7 @@ for (const [status, message] of [
       await route.continue();
     }
   });
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -424,7 +429,7 @@ test('a capacity-rejected restore reports that it was not applied', async ({ bro
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; owner_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.owner_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -444,7 +449,7 @@ test('closing a board warns before discarding unsaved input', async ({ browser, 
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   async function open() {
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(session.editor_token);
@@ -467,7 +472,7 @@ test('closing a board preserves pending edits for the same identity only', async
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   async function open(token: string) {
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
@@ -495,7 +500,7 @@ test('an oversized version name stays in the input and can be shortened', async 
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; owner_token: string } = await response.json();
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.owner_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -525,7 +530,7 @@ test('a full version history explains how to save after deleting a version', asy
     expect(saved.ok()).toBe(true);
   }
   const page = await browser.newPage();
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.owner_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -548,7 +553,7 @@ test('a shared restore preserves an offline editor later creation', async ({ bro
   const owner = await browser.newPage();
   const editor = await browser.newPage();
   for (const [page, token] of [[owner, session.owner_token], [editor, session.editor_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -591,7 +596,7 @@ test('a lost create acknowledgement can recover after a restore', async ({ brows
   const owner = await browser.newPage();
   const editor = await browser.newPage();
   for (const [page, token] of [[owner, session.owner_token], [editor, session.editor_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -645,7 +650,7 @@ test('a confirmed create missing from the reconnect snapshot recovers after rest
     });
   });
   for (const [page, token] of [[owner, session.owner_token], [editor, session.editor_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -689,7 +694,7 @@ test('an offline tab does not confirm another tab change from a stale board', as
     });
   });
   for (const [page, token] of [[observer, session.editor_token], [editor, session.editor_token], [owner, session.owner_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -776,7 +781,7 @@ test('an editor can move and an owner can resize an object for a live viewer', a
     [owner, session.owner_token],
     [viewer, session.viewer_token],
   ] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -822,7 +827,7 @@ test('an editor can move and an owner can resize an object for a live viewer', a
   expect(result.objects[0].h).toBeGreaterThan(145);
   const patchesBeforeOffline = editorPatches.length;
   await editor.context().setOffline(true);
-  await expect(editor.getByText('Existing objects can only be moved or resized while connected.', { exact: true })).toBeVisible();
+  await expect(editor.getByText('Existing objects can only be edited while connected.', { exact: true })).toBeVisible();
   await editor.mouse.move(editorBounds.x + 200, editorBounds.y + 180);
   await editor.mouse.down();
   await editor.mouse.move(editorBounds.x + 250, editorBounds.y + 210, { steps: 3 });
@@ -854,7 +859,7 @@ test('a delayed move does not overwrite a concurrent resize', async ({ browser, 
     await route.continue();
   });
   for (const [page, token] of [[editor, session.editor_token], [owner, session.owner_token]] as const) {
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -930,7 +935,7 @@ test('a concurrent resize releases a durably acknowledged move', async ({ browse
     await responseGate;
     await route.fulfill({ response: saved });
   });
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -977,7 +982,7 @@ test('an uncertain move acknowledgement restores authoritative editing and warns
   const page = await browser.newPage();
   await page.route(`**/api/boards/${session.board_id}/objects/*`, async (route) =>
     route.fulfill({ status: 200, json: {} }));
-  await page.goto('/');
+  await openEvaluationAccess(page);
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
@@ -1015,7 +1020,7 @@ test('viewers and commenters can select and pan but cannot mutate objects', asyn
       if (route.request().method() === 'PATCH') patches++;
       await route.continue();
     });
-    await page.goto('/');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -1038,4 +1043,191 @@ test('viewers and commenters can select and pan but cannot mutate objects', asyn
     headers: { authorization: `Bearer ${session.editor_token}` },
   });
   expect(await list.json()).toMatchObject({ objects: [{ x: 100, y: 100, w: 200, h: 120 }] });
+});
+
+test('an editor can edit text and undo and redo the edit', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const created = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Before' },
+  });
+  expect(created.ok()).toBe(true);
+  const page = await browser.newPage();
+  await openEvaluationAccess(page);
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Select Before' }).click();
+  await page.getByLabel('Selected object text').fill('After');
+  await page.getByRole('button', { name: 'Save text' }).click();
+  await expect(page.getByRole('button', { name: 'Select After' })).toBeVisible();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByRole('button', { name: 'Select Before' })).toBeVisible();
+  await page.getByRole('button', { name: 'Redo' }).click();
+  await expect(page.getByRole('button', { name: 'Select After' })).toBeVisible();
+  const concurrent = await request.patch(`/api/boards/${session.board_id}/objects/${(await created.json<{ id: string }>()).id}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { text: 'Another editor change' },
+  });
+  expect(concurrent.ok()).toBe(true);
+  await expect(page.getByRole('button', { name: 'Select Another editor change' })).toBeVisible();
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect(page.getByRole('alert')).toContainText('changed by someone else');
+  await expect(page.getByRole('button', { name: 'Select Another editor change' })).toBeVisible();
+  await page.close();
+});
+
+test('disjoint text edits from two browser editors merge', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const created = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    data: { type: 'text', x: 80, y: 80, w: 240, h: 120, text: 'hello world' },
+  });
+  expect(created.ok()).toBe(true);
+  const owner = await browser.newPage();
+  const editor = await browser.newPage();
+  for (const [page, token] of [
+    [owner, session.owner_token], [editor, session.editor_token],
+  ] as const) {
+    await openEvaluationAccess(page);
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select hello world' }).click();
+  }
+  await owner.getByLabel('Selected object text').fill('hello brave world');
+  await editor.getByLabel('Selected object text').fill('hello world!');
+  await Promise.all([
+    owner.getByRole('button', { name: 'Save text' }).click(),
+    editor.getByRole('button', { name: 'Save text' }).click(),
+  ]);
+  await expect(owner.getByRole('button', { name: 'Select hello brave world!' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Select hello brave world!' })).toBeVisible();
+  await expect(owner.getByLabel('Selected object text')).toHaveValue('hello brave world!');
+  await expect(editor.getByLabel('Selected object text')).toHaveValue('hello brave world!');
+  await owner.close();
+  await editor.close();
+});
+
+test('a delayed text acknowledgement cannot replace another selection draft', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const endpoint = `/api/boards/${session.board_id}/objects`;
+  for (const text of ['First draft', 'Second draft']) {
+    const created = await request.post(endpoint, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+      data: { type: 'text', x: 80, y: 80, w: 240, h: 120, text },
+    });
+    expect(created.ok()).toBe(true);
+  }
+  const page = await browser.newPage();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(`**${endpoint}/*`, async (route) => {
+    if (route.request().method() === 'PATCH') {
+      await gate;
+    }
+    await route.continue();
+  });
+  await openEvaluationAccess(page);
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Select First draft' }).click();
+  await page.getByLabel('Selected object text').fill('First changed');
+  await page.getByRole('button', { name: 'Save text' }).click();
+  await page.getByRole('button', { name: 'Select Second draft' }).click();
+  await page.getByLabel('Selected object text').fill('Second unsaved');
+  release();
+  await expect(page.getByLabel('Selected object text')).toHaveValue('Second unsaved');
+  await expect(page.getByRole('button', { name: 'Select First changed' })).toBeVisible();
+
+  let releaseSame!: () => void;
+  const sameGate = new Promise<void>((resolve) => { releaseSame = resolve; });
+  await page.route(`**${endpoint}/*`, async (route) => {
+    if (route.request().method() === 'PATCH') await sameGate;
+    await route.continue();
+  });
+  await page.getByRole('button', { name: 'Select First changed' }).click();
+  await page.getByLabel('Selected object text').fill('First pending');
+  await page.getByRole('button', { name: 'Save text' }).click();
+  await page.getByLabel('Selected object text').fill('First newer typing');
+  releaseSame();
+  await expect(page.getByLabel('Selected object text')).toHaveValue('First newer typing');
+  await expect(page.getByRole('button', { name: 'Select First pending' })).toBeVisible();
+  await page.close();
+});
+
+test('connectors attach and moving a frame moves its grouped contents', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const create = (data: object) => request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` }, data,
+  });
+  const frame = await create({ type: 'frame', x: 40, y: 40, w: 320, h: 220, text: 'Grouping frame' });
+  const first = await create({ type: 'sticky', x: 90, y: 90, w: 160, h: 100, text: 'First endpoint' });
+  const second = await create({ type: 'rect', x: 500, y: 100, w: 160, h: 100, text: 'Second endpoint' });
+  const connector = await create({ type: 'connector', x: 250, y: 140, w: 250, h: 10, text: 'Relationship' });
+  expect(frame.ok() && first.ok() && second.ok() && connector.ok()).toBe(true);
+  const frameId = (await frame.json<{ id: string }>()).id;
+  const firstId = (await first.json<{ id: string }>()).id;
+  const secondId = (await second.json<{ id: string }>()).id;
+  const connectorId = (await connector.json<{ id: string }>()).id;
+
+  const page = await browser.newPage();
+  await openEvaluationAccess(page);
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Select Relationship' }).click();
+  await page.getByLabel('Connector start').selectOption(firstId);
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const result = await list.json<{ objects: { id: string; startId?: string }[] }>();
+    return result.objects.find((object) => object.id === connectorId)?.startId;
+  }).toBe(firstId);
+  await page.getByLabel('Connector end').selectOption(secondId);
+  await page.getByRole('button', { name: 'Select First endpoint' }).click();
+  await page.getByLabel('Parent frame').selectOption(frameId);
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const result = await list.json<{ objects: { id: string; frameId?: string }[] }>();
+    return result.objects.find((object) => object.id === firstId)?.frameId;
+  }).toBe(frameId);
+  await expect(page.getByText('Saving object change…')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Select Grouping frame' }).click();
+  const moveFrame = await request.patch(`/api/boards/${session.board_id}/objects/${frameId}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { x: 80, y: 65 },
+  });
+  expect(moveFrame.ok()).toBe(true);
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const result = await list.json<{ objects: { id: string; x: number; y: number }[] }>();
+    const note = result.objects.find((object) => object.id === firstId);
+    return note && [Math.round(note.x), Math.round(note.y)];
+  }).toEqual([130, 115]);
+  const cyclic = await request.patch(`/api/boards/${session.board_id}/objects/${frameId}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { frameId },
+  });
+  expect(cyclic.status()).toBe(400);
+  await page.close();
 });

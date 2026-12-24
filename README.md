@@ -3,8 +3,12 @@
 Mirro is an early prototype of a collaborative whiteboard. The current stage
 provides GitHub OAuth sessions, workspaces, private boards, server-authoritative
 board roles, revocable role-specific invitations, an evaluation preview,
-object APIs, server-side role checks, pan and zoom, online object selection,
-movement and resizing, cursors, and live updates from a per-board Yjs document.
+object APIs, pan and zoom, online object selection, text editing, movement and
+resizing, connector attachments, frame membership, per-user undo and redo,
+cursors, and live updates from a per-board Yjs document. Preview cursors show
+evaluation roles rather than user names. Text edits based on the same earlier
+value merge when disjoint; overlapping edits are rejected with a visible
+conflict message so a collaborator's text is not silently overwritten.
 
 ## Run locally
 
@@ -92,11 +96,10 @@ their active board sockets and subsequent board requests are re-authorized.
 
 ## Current limitations
 
-This is not yet a production application. Live GitHub OAuth, text editing,
-per-user undo and redo, connector attachments, frame grouping,
-automatic history checkpoints, comments, and exports are not implemented.
-The preview can create all six basic object types offline, but cannot edit,
-move or resize existing objects offline.
+This is not yet a production application. Live GitHub OAuth has not been
+verified; multi-selection, object deletion, automatic history checkpoints,
+comments, and exports are not implemented. Existing objects can be moved and
+resized only while connected.
 Browser edits use the object API; WebSockets deliver server document updates
 and ephemeral cursor presence.
 
