@@ -1,0 +1,204 @@
+import { env, exports } from 'cloudflare:workers';
+import { applyD1Migrations } from 'cloudflare:test';
+import { beforeAll, expect, it } from 'vitest';
+import migration from '../migrations/0001_identity.sql?raw';
+
+beforeAll(async () => {
+  await applyD1Migrations(env.DB, [{
+    name: '0001_identity.sql',
+    queries: migration.split(';').map((query) => query.trim()).filter(Boolean),
+  }]);
+});
+
+async function signedIn(name: string) {
+  const id = crypto.randomUUID();
+  const token = crypto.randomUUID() + crypto.randomUUID();
+  const hash = Array.from(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+  await env.DB.batch([
+    env.DB.prepare(
+      'INSERT INTO users (id, github_id, github_login, display_name, avatar_url, created_at) VALUES (?, ?, ?, ?, NULL, ?)',
+    ).bind(id, `${name}-${id}`, name, name, Date.now()),
+    env.DB.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
+      .bind(hash, id, Date.now() + 60_000),
+  ]);
+  return { id, cookie: `mirro_session=${token}` };
+}
+
+async function workspace(cookie: string, name = 'M1 workspace') {
+  const response = await exports.default.fetch('http://mirro.test/api/workspaces', {
+    method: 'POST',
+    headers: { cookie, origin: 'http://mirro.test', 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  expect(response.status).toBe(201);
+  return await response.json<{ id: string }>();
+}
+
+async function board(cookie: string, workspaceId: string, name = 'M1 board') {
+  const response = await exports.default.fetch(
+    `http://mirro.test/api/workspaces/${workspaceId}/boards`,
+    {
+      method: 'POST',
+      headers: { cookie, origin: 'http://mirro.test', 'content-type': 'application/json' },
+      body: JSON.stringify({ name }),
+    },
+  );
+  expect(response.status).toBe(201);
+  return await response.json<{ id: string }>();
+}
+
+async function invite(cookie: string, boardId: string, role: 'editor' | 'commenter' | 'viewer') {
+  const response = await exports.default.fetch(
+    `http://mirro.test/api/boards/${boardId}/invitations`,
+    {
+      method: 'POST',
+      headers: { cookie, origin: 'http://mirro.test', 'content-type': 'application/json' },
+      body: JSON.stringify({ role }),
+    },
+  );
+  expect(response.status).toBe(201);
+  return await response.json<{ id: string; token: string; role: string }>();
+}
+
+it('requires explicit OAuth configuration and does not expose credentials', async () => {
+  const response = await exports.default.fetch('http://mirro.test/api/auth/github');
+  expect(response.status).toBe(503);
+  expect(await response.text()).toBe('GitHub sign-in is not configured');
+  expect(response.headers.get('cache-control')).toBe('no-store');
+});
+
+it('creates authenticated workspaces and private boards', async () => {
+  const owner = await signedIn('owner-private');
+  const outsider = await signedIn('outsider-private');
+  const createdWorkspace = await workspace(owner.cookie);
+  const createdBoard = await board(owner.cookie, createdWorkspace.id);
+
+  const ownerBoards = await exports.default.fetch(
+    `http://mirro.test/api/workspaces/${createdWorkspace.id}/boards`,
+    { headers: { cookie: owner.cookie } },
+  );
+  expect(await ownerBoards.json()).toEqual({
+    boards: [{ ...createdBoard, workspace_id: createdWorkspace.id, name: 'M1 board', role: 'owner' }],
+  });
+  const denied = await exports.default.fetch(`http://mirro.test/api/boards/${createdBoard.id}`, {
+    headers: { cookie: outsider.cookie },
+  });
+  expect(denied.status).toBe(403);
+});
+
+it('redeems role-specific invitations without exposing sibling boards or downgrading roles', async () => {
+  const owner = await signedIn('owner-invite');
+  const editor = await signedIn('editor-invite');
+  const createdWorkspace = await workspace(owner.cookie);
+  const shared = await board(owner.cookie, createdWorkspace.id, 'Shared');
+  await board(owner.cookie, createdWorkspace.id, 'Private');
+  const editorInvite = await invite(owner.cookie, shared.id, 'editor');
+
+  const redeemed = await exports.default.fetch(
+    `http://mirro.test/api/invitations/${editorInvite.token}`,
+    { method: 'POST', headers: { cookie: editor.cookie, origin: 'http://mirro.test' } },
+  );
+  expect(redeemed.ok).toBe(true);
+  expect(await redeemed.json()).toEqual({ role: 'editor' });
+
+  const lower = await invite(owner.cookie, shared.id, 'viewer');
+  const lowerResult = await exports.default.fetch(
+    `http://mirro.test/api/invitations/${lower.token}`,
+    { method: 'POST', headers: { cookie: editor.cookie, origin: 'http://mirro.test' } },
+  );
+  expect(await lowerResult.json()).toEqual({ role: 'editor' });
+
+  const discovered = await exports.default.fetch(
+    `http://mirro.test/api/workspaces/${createdWorkspace.id}/boards`,
+    { headers: { cookie: editor.cookie } },
+  );
+  expect(await discovered.json()).toEqual({
+    boards: [{ id: shared.id, workspace_id: createdWorkspace.id, name: 'Shared', role: 'editor' }],
+  });
+  const write = await exports.default.fetch(`http://mirro.test/api/boards/${shared.id}/objects`, {
+    method: 'POST',
+    headers: { cookie: editor.cookie, origin: 'http://mirro.test' },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 100, h: 80, text: 'Allowed' }),
+  });
+  expect(write.ok).toBe(true);
+  await write.body?.cancel();
+});
+
+it('lets only owners manage members and retains an owner', async () => {
+  const owner = await signedIn('owner-members');
+  const editor = await signedIn('editor-members');
+  const createdWorkspace = await workspace(owner.cookie);
+  const createdBoard = await board(owner.cookie, createdWorkspace.id);
+  const editorInvite = await invite(owner.cookie, createdBoard.id, 'editor');
+  await exports.default.fetch(`http://mirro.test/api/invitations/${editorInvite.token}`, {
+    method: 'POST', headers: { cookie: editor.cookie, origin: 'http://mirro.test' },
+  });
+
+  const forbidden = await exports.default.fetch(
+    `http://mirro.test/api/boards/${createdBoard.id}/members`,
+    { headers: { cookie: editor.cookie } },
+  );
+  expect(forbidden.status).toBe(403);
+  const removeOwner = await exports.default.fetch(
+    `http://mirro.test/api/boards/${createdBoard.id}/members/${owner.id}`,
+    { method: 'DELETE', headers: { cookie: owner.cookie, origin: 'http://mirro.test' } },
+  );
+  expect(removeOwner.status).toBe(409);
+  expect(await removeOwner.text()).toBe('Board must retain at least one owner');
+
+  const demote = await exports.default.fetch(
+    `http://mirro.test/api/boards/${createdBoard.id}/members/${owner.id}`,
+    {
+      method: 'PUT',
+      headers: { cookie: owner.cookie, origin: 'http://mirro.test', 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'viewer' }),
+    },
+  );
+  expect(demote.status).toBe(409);
+
+  const changeEditor = await exports.default.fetch(
+    `http://mirro.test/api/boards/${createdBoard.id}/members/${editor.id}`,
+    {
+      method: 'PUT',
+      headers: { cookie: owner.cookie, origin: 'http://mirro.test', 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'viewer' }),
+    },
+  );
+  expect(changeEditor.ok).toBe(true);
+  const blockedWrite = await exports.default.fetch(`http://mirro.test/api/boards/${createdBoard.id}/objects`, {
+    method: 'POST',
+    headers: { cookie: editor.cookie, origin: 'http://mirro.test' },
+    body: JSON.stringify({ type: 'sticky', x: 0, y: 0, w: 100, h: 80, text: 'Blocked' }),
+  });
+  expect(blockedWrite.status).toBe(403);
+});
+
+it('revokes future invitation redemption without removing existing access', async () => {
+  const owner = await signedIn('owner-revoke');
+  const first = await signedIn('first-redeemer');
+  const second = await signedIn('second-redeemer');
+  const createdWorkspace = await workspace(owner.cookie);
+  const createdBoard = await board(owner.cookie, createdWorkspace.id);
+  const createdInvite = await invite(owner.cookie, createdBoard.id, 'viewer');
+
+  await exports.default.fetch(`http://mirro.test/api/invitations/${createdInvite.token}`, {
+    method: 'POST', headers: { cookie: first.cookie, origin: 'http://mirro.test' },
+  });
+  const revoke = await exports.default.fetch(
+    `http://mirro.test/api/boards/${createdBoard.id}/invitations/${createdInvite.id}`,
+    { method: 'DELETE', headers: { cookie: owner.cookie, origin: 'http://mirro.test' } },
+  );
+  expect(revoke.status).toBe(204);
+  const denied = await exports.default.fetch(
+    `http://mirro.test/api/invitations/${createdInvite.token}`,
+    { method: 'POST', headers: { cookie: second.cookie, origin: 'http://mirro.test' } },
+  );
+  expect(denied.status).toBe(404);
+  const retained = await exports.default.fetch(`http://mirro.test/api/boards/${createdBoard.id}/objects`, {
+    headers: { cookie: first.cookie },
+  });
+  expect(retained.ok).toBe(true);
+});

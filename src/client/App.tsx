@@ -4,10 +4,12 @@ import { Ellipse, Group, Layer, Line, Rect, Stage, Text, Transformer } from 'rea
 import * as Y from 'yjs';
 import { maxContentRequestBytes, objectTypes, readObjects, versionLimitError, type BoardObject } from '../shared/board';
 import AiPanel from './AiPanel';
+import { IdentityPanel } from './IdentityPanel';
+import { SharePanel } from './SharePanel';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingObject } from './pending';
+import type { Role } from '../shared/identity';
 
-type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
 type Session = { board: string; role: Role; userId: string };
 type Cursor = { name: Role; x: number; y: number };
 type Version = { id: string; name: string; created_at: number };
@@ -183,7 +185,8 @@ export function App() {
       const value: unknown = JSON.parse(saved);
       if (!value || typeof value !== 'object' ||
         !('board' in value) || typeof value.board !== 'string' || !/^[a-f0-9]{64}$/.test(value.board) ||
-        !('userId' in value) || typeof value.userId !== 'string' || !/^token:[a-f0-9]{64}$/.test(value.userId) ||
+        !('userId' in value) || typeof value.userId !== 'string' ||
+        !/^(?:token:[a-f0-9]{64}|user:[a-f0-9-]{36})$/.test(value.userId) ||
         !('role' in value) || !isRole(value.role)) {
         throw new Error('Invalid saved session');
       }
@@ -519,6 +522,20 @@ export function App() {
     return () => controller.abort();
   }, [session, status]);
 
+  function openAccountBoard(boardId: string, role: Role, userId: string) {
+    const next = { board: boardId, role, userId };
+    setSession(next);
+    setBoard('');
+    setStatus('Not connected');
+    try {
+      sessionStorage.setItem('mirro:active-board', JSON.stringify(next));
+      setSessionSaved(true);
+    } catch (cause) {
+      console.error('Unable to save the board session', cause);
+      setSessionSaved(false);
+    }
+  }
+
   async function openBoard(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
@@ -535,6 +552,7 @@ export function App() {
         !('user_id' in result) || typeof result.user_id !== 'string') {
         throw new Error('The board returned an invalid session.');
       }
+
       setToken('');
       const next = { board: board.trim(), role: result.role, userId: result.user_id };
       try {
@@ -792,20 +810,27 @@ export function App() {
     <main className="app">
       <aside className="sidebar">
         <div className="brand"><span className="mark">M</span><div><strong>Mirro</strong><small>Collaborative whiteboard</small></div></div>
-        <div className="section-label">EVALUATION PREVIEW</div>
+        <div className="section-label">ACCOUNT & EVALUATION PREVIEW</div>
         {!session ? (
-          <form onSubmit={openBoard} className="form">
-            <h1>Open a board</h1>
-            <p>Use a board ID and token from an evaluation session.</p>
-            <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
-            <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
-            <button type="submit">Open board</button>
-          </form>
+          <>
+            <IdentityPanel onOpen={openAccountBoard} />
+            <details>
+              <summary>Evaluation access</summary>
+              <form onSubmit={openBoard} className="form">
+                <h2>Open evaluation board</h2>
+                <p>Use a board ID and token from an evaluation session.</p>
+                <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
+                <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
+                <button type="submit">Open board</button>
+              </form>
+            </details>
+          </>
         ) : (
           <>
             <h1>Live board</h1>
             <p className="meta">{session.role} access</p>
             <button type="button" onClick={closeBoard} disabled={historyBusy || !!pendingGeometry}>Close board</button>
+            {session.role === 'owner' && <SharePanel board={session.board} />}
             {sessionSaved && serviceWorkerReady && cacheReady && localReady && <p>Offline ready</p>}
             {(session.role === 'owner' || session.role === 'editor') && (
               <form onSubmit={addObject} className="form">

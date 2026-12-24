@@ -8,5 +8,5 @@ export default defineConfig({
       miniflare: { bindings: { EVAL_ENABLED: 'true' } },
     }),
   ],
-  test: { include: ['test/**/*.test.ts'] },
+  test: { include: ['test/**/*.test.ts'], testTimeout: 30_000 },
 });

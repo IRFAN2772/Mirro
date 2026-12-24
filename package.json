@@ -8,6 +8,8 @@
     "dev:worker": "wrangler dev",
     "dev:e2e": "npm run build && wrangler dev --ip 127.0.0.1 --port 8787 --var EVAL_ENABLED:true --var EVAL_SESSION_LIMIT:10000 --assets dist",
     "build": "vite build",
+    "db:migrate:local": "wrangler d1 migrations apply mirro --local",
+    "db:migrate:remote": "wrangler d1 migrations apply mirro --remote",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.worker.json --noEmit"

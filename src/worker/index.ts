@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
+import type { Role } from '../shared/identity';
 import {
   isObjectInput, maxContentRequestBytes, maxNamedVersions, readObjects, versionLimitError,
   type BoardObject, type ObjectInput,
@@ -8,22 +9,35 @@ import {
   aiProvider, buildPrompt, maxAiInputBytes, parseAiResult, validateAiCreateInput,
   type AiCreateInput, type AiOperation, type AiResult, type ClusterResult,
 } from './ai';
+import { handleIdentityRequest, sessionUser } from './identity';
 
 export type Env = {
   BOARDS: DurableObjectNamespace<Board>;
+  DB: D1Database;
   AI_QUEUE?: Pick<Queue<AiQueueMessage>, 'send'>;
   AI?: { run(model: string, inputs: Record<string, unknown>): Promise<unknown> };
   AI_MODEL?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  OAUTH_REDIRECT_URI?: string;
   EVAL_ENABLED: string;
   EVAL_SESSION_LIMIT: string;
   EVAL_SESSION_RATE_LIMITER: RateLimit;
 };
 
-type Role = 'owner' | 'editor' | 'commenter' | 'viewer';
+export type { Role } from '../shared/identity';
 type CreateIntent = { actor: string; input: string };
 type Presence = { id: string; identity: string; role: Role; x?: number; y?: number };
 type Version = { id: string; name: string; created_at: number; state: Uint8Array };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
+type Invitation = {
+  id: string;
+  secret_hash: string;
+  role: Exclude<Role, 'owner'>;
+  created_at: number;
+  expires_at: number;
+  revoked_at?: number;
+};
 type AiState = 'queued' | 'running' | 'applying' | 'complete' | 'failed';
 type AiFailure = { code: string; message: string };
 type AiJob = {
@@ -79,6 +93,8 @@ const maxAiOutboxRetryMs = 15 * 60_000;
 const maxAiOutboxAttempts = 6;
 const aiProcessingLeaseMs = 5 * 60_000;
 const maxAiProcessingAttempts = 3;
+const roleRank: Record<Role, number> = { viewer: 0, commenter: 1, editor: 2, owner: 3 };
+const invitationLifetimeSeconds = 7 * 24 * 60 * 60;
 
 function evaluationSessionLimit(value: unknown): number | null {
   if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null;
@@ -98,6 +114,14 @@ function boardId(namespace: DurableObjectNamespace<Board>, value: string): Durab
 async function tokenKey(token: string): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
   return `token:${Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function principalKey(userId: string): string {
+  return `user:${userId}`;
+}
+
+function isRole(value: unknown): value is Role {
+  return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
 }
 
 function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
@@ -273,6 +297,10 @@ export class Board extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.hostname === 'board.internal' && url.pathname === '/initialize' &&
+      request.method === 'POST') {
+      return this.initializeBoard(request);
+    }
     if (url.hostname === 'board.internal' && url.pathname === '/internal/evaluation-session-reserve' &&
       request.method === 'POST') {
       return this.reserveEvaluationSession();
@@ -294,9 +322,28 @@ export class Board extends DurableObject<Env> {
       return this.handleInternalAi(request, url);
     }
 
+    if (url.hostname === 'board.internal' && url.pathname === '/access' && request.method === 'GET') {
+      const userId = request.headers.get('x-mirro-user-id');
+      if (!userId || !/^[a-f0-9-]{36}$/.test(userId)) return new Response('Unauthorized', { status: 401 });
+      const role = await this.ctx.storage.get<Role>(principalKey(userId));
+      return role ? Response.json({ role }) : new Response('Forbidden', { status: 403 });
+    }
+    if (url.hostname === 'board.internal' && url.pathname === '/invitations/info' &&
+      request.method === 'GET') {
+      return this.invitationInfo(request);
+    }
+    if (url.hostname === 'board.internal' && url.pathname === '/invitations/redeem' &&
+      request.method === 'POST') {
+      return this.redeemInvitation(request);
+    }
     const authorization = request.headers.get('authorization');
     const match = authorization?.match(/^Bearer (.+)$/i);
-    const identity = match && await tokenKey(match[1]);
+    const internalUser = request.headers.get('x-mirro-user-id');
+    const identity = match
+      ? await tokenKey(match[1])
+      : internalUser && /^[a-f0-9-]{36}$/.test(internalUser)
+        ? principalKey(internalUser)
+        : null;
     const role = identity && await this.ctx.storage.get<Role>(identity);
     if (!identity || !role) return new Response('Unauthorized', { status: 401 });
     const expectedIdentity = request.headers.get('x-mirro-identity');
@@ -306,6 +353,12 @@ export class Board extends DurableObject<Env> {
     if (url.pathname === '/auth' && request.method === 'GET') return Response.json({ role, user_id: identity });
     if (url.pathname.startsWith('/ai')) {
       return this.handleAi(request, url, identity, role);
+    }
+    if (url.pathname === '/members' || url.pathname.startsWith('/members/')) {
+      return this.handleMembers(request, url, identity, role);
+    }
+    if (url.pathname === '/invitations' || url.pathname.startsWith('/invitations/')) {
+      return this.handleInvitations(request, url, role);
     }
     if (url.pathname === '/sync' && request.method === 'GET') {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
@@ -400,7 +453,183 @@ export class Board extends DurableObject<Env> {
       throw error;
     }
     const id = objectMatch ? objectMatch[1] : intent ?? crypto.randomUUID();
-    return this.serialize(() => this.mutate(id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true'));
+    return this.serialize(() => this.mutate(
+      id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true',
+    ));
+  }
+
+  private async initializeBoard(request: Request): Promise<Response> {
+    if (await this.ctx.storage.get('initialized')) return new Response('Already initialized', { status: 409 });
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch (error) {
+      if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+      throw error;
+    }
+    if (!body || typeof body !== 'object' || !('owner_id' in body) ||
+      typeof body.owner_id !== 'string' || !/^[a-f0-9-]{36}$/.test(body.owner_id) ||
+      !('workspace_id' in body) || typeof body.workspace_id !== 'string' ||
+      !/^[a-f0-9-]{36}$/.test(body.workspace_id)) {
+      return new Response('Invalid board initialization', { status: 400 });
+    }
+    await this.ctx.storage.put({
+      initialized: true,
+      workspace_id: body.workspace_id,
+      [principalKey(body.owner_id)]: 'owner',
+    });
+    return new Response(null, { status: 204 });
+  }
+
+  private async invitationInfo(request: Request): Promise<Response> {
+    const secret = request.headers.get('x-mirro-invitation-secret');
+    if (!secret) return new Response('Invitation not found', { status: 404 });
+    const hash = await tokenKey(secret);
+    const invitation = (await this.listRecords<Invitation>('invitation:'))
+      .find((item) => item.secret_hash === hash);
+    if (!invitation || invitation.revoked_at !== undefined || invitation.expires_at <= Date.now()) {
+      return new Response('Invitation not found', { status: 404 });
+    }
+    return Response.json({
+      role: invitation.role, expires_at: invitation.expires_at,
+    }, { headers: { 'cache-control': 'no-store' } });
+  }
+
+  private async redeemInvitation(request: Request): Promise<Response> {
+    const userId = request.headers.get('x-mirro-user-id');
+    let secretBody: { secret?: unknown };
+    try {
+      secretBody = await request.json<{ secret?: unknown }>();
+    } catch (error) {
+      if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+      throw error;
+    }
+    if (!userId || !/^[a-f0-9-]{36}$/.test(userId) ||
+      typeof secretBody.secret !== 'string') {
+      return new Response('Invalid invitation', { status: 400 });
+    }
+    const hash = await tokenKey(secretBody.secret);
+    return this.serialize(async () => {
+      const invitation = (await this.listRecords<Invitation>('invitation:'))
+        .find((item) => item.secret_hash === hash);
+      if (!invitation || invitation.revoked_at !== undefined || invitation.expires_at <= Date.now()) {
+        return new Response('Invitation not found', { status: 404 });
+      }
+      const identity = principalKey(userId);
+      const current = await this.ctx.storage.get<Role>(identity);
+      const role = current && roleRank[current] >= roleRank[invitation.role] ? current : invitation.role;
+      if (current !== role) await this.ctx.storage.put(identity, role);
+      return Response.json({ role });
+    });
+  }
+
+  private async handleMembers(
+    request: Request, url: URL, identity: string, role: Role,
+  ): Promise<Response> {
+    if (role !== 'owner') return new Response('Forbidden', { status: 403 });
+    const members = url.pathname.match(/^\/members\/([a-f0-9-]{36})$/);
+    if (url.pathname === '/members' && request.method === 'GET') {
+      const stored = await this.ctx.storage.list<Role>({ prefix: 'user:' });
+      return Response.json({
+        members: Array.from(stored, ([key, value]) => ({ user_id: key.slice(5), role: value }))
+          .sort((a, b) => a.user_id.localeCompare(b.user_id)),
+      });
+    }
+    if (!members || (request.method !== 'PUT' && request.method !== 'DELETE')) {
+      return new Response('Not found', { status: 404 });
+    }
+    const targetIdentity = principalKey(members[1]);
+    return this.serialize(async () => {
+      const current = await this.ctx.storage.get<Role>(targetIdentity);
+      if (request.method === 'DELETE') {
+        if (!current) return new Response('Member not found', { status: 404 });
+        if (current === 'owner' && await this.ownerCount() === 1) {
+          return new Response('Board must retain at least one owner', { status: 409 });
+        }
+        await this.ctx.storage.delete(targetIdentity);
+        this.closeMemberSockets(targetIdentity);
+        return new Response(null, { status: 204 });
+      }
+      let body: { role?: unknown };
+      try {
+        body = await request.json<{ role?: unknown }>();
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+        throw error;
+      }
+      if (!isRole(body.role)) return new Response('Invalid board role', { status: 400 });
+      if (current === 'owner' && body.role !== 'owner' && await this.ownerCount() === 1) {
+        return new Response('Board must retain at least one owner', { status: 409 });
+      }
+      await this.ctx.storage.put(targetIdentity, body.role);
+      if (targetIdentity !== identity) this.closeMemberSockets(targetIdentity);
+      return Response.json({ user_id: members[1], role: body.role });
+    });
+  }
+
+  private async handleInvitations(
+    request: Request, url: URL, role: Role,
+  ): Promise<Response> {
+    if (role !== 'owner') return new Response('Forbidden', { status: 403 });
+    if (url.pathname === '/invitations' && request.method === 'GET') {
+      const invitations = (await this.listRecords<Invitation>('invitation:'))
+        .map(({ secret_hash: _secret, ...item }) => item)
+        .sort((a, b) => b.created_at - a.created_at);
+      return Response.json({ invitations });
+    }
+    if (url.pathname === '/invitations' && request.method === 'POST') {
+      let body: { role?: unknown; lifetime_days?: unknown };
+      try {
+        body = await request.json<{ role?: unknown; lifetime_days?: unknown }>();
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+        throw error;
+      }
+      if (body.role !== 'editor' && body.role !== 'commenter' && body.role !== 'viewer') {
+        return new Response('Invitation role must be editor, commenter, or viewer', { status: 400 });
+      }
+      const days = body.lifetime_days === undefined ? 7 : body.lifetime_days;
+      if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > 30) {
+        return new Response('Invitation lifetime must be between 1 and 30 days', { status: 400 });
+      }
+      const id = crypto.randomUUID();
+      const secret = crypto.randomUUID() + crypto.randomUUID();
+      const invitation: Invitation = {
+        id, secret_hash: await tokenKey(secret), role: body.role,
+        created_at: Date.now(),
+        expires_at: Date.now() + days * 24 * 60 * 60 * 1000,
+      };
+      await this.ctx.storage.put(`invitation:${id}`, invitation);
+      return Response.json({
+        token: `${this.ctx.id.toString()}.${secret}`,
+        id, role: body.role, expires_at: invitation.expires_at,
+      }, { status: 201 });
+    }
+    const invitation = url.pathname.match(/^\/invitations\/([a-f0-9-]{36})$/);
+    if (invitation && request.method === 'DELETE') {
+      return this.serialize(async () => {
+        const key = `invitation:${invitation[1]}`;
+        const current = await this.ctx.storage.get<Invitation>(key);
+        if (!current) return new Response('Invitation not found', { status: 404 });
+        if (current.revoked_at === undefined) {
+          await this.ctx.storage.put(key, { ...current, revoked_at: Date.now() });
+        }
+        return new Response(null, { status: 204 });
+      });
+    }
+    return new Response('Not found', { status: 404 });
+  }
+
+  private async ownerCount(): Promise<number> {
+    const roles = await this.ctx.storage.list<Role>();
+    return Array.from(roles.values()).filter((role) => role === 'owner').length;
+  }
+
+  private closeMemberSockets(identity: string): void {
+    for (const socket of this.ctx.getWebSockets()) {
+      const presence: Presence = socket.deserializeAttachment();
+      if (presence.identity === identity) socket.close(4403, 'Board access changed');
+    }
   }
 
   private async handleAi(
@@ -941,6 +1170,10 @@ export class Board extends DurableObject<Env> {
   private async mutate(
     id: string, patch: boolean, input: unknown, actor: string, idempotent: boolean, recover: boolean,
   ): Promise<Response> {
+    const currentRole = await this.ctx.storage.get<Role>(actor);
+    if (currentRole !== 'owner' && currentRole !== 'editor') {
+      return new Response('Forbidden', { status: 403 });
+    }
     const current = patch && readObjects(this.doc).find((object) => object.id === id);
     if (patch && !current) return new Response('Not found', { status: 404 });
     let fields: string[] = [];
@@ -1095,7 +1328,7 @@ export class Board extends DurableObject<Env> {
     }
     const presence: Presence = socket.deserializeAttachment();
     const role = await this.ctx.storage.get<Role>(presence.identity);
-    if (this.env.EVAL_ENABLED !== 'true' || !role) {
+    if (!role) {
       socket.close(1008, 'Board access unavailable');
       return;
     }
@@ -1119,6 +1352,8 @@ export class Board extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const identityResponse = await handleIdentityRequest(request, env, url);
+    if (identityResponse) return identityResponse;
     if (url.pathname === '/api/eval/session' && request.method === 'POST') {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
       let success: boolean;
@@ -1204,13 +1439,13 @@ export default {
     }
     const aiMatch = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/ai(?:\/([a-f0-9-]{36})(\/undo)?)?$/);
     if (aiMatch) {
-      if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
       const id = boardId(env.BOARDS, aiMatch[1]);
       if (!id) return new Response('Not found', { status: 404 });
       const forwarded = new Request(
         `https://board.internal/ai${aiMatch[2] ? `/${aiMatch[2]}${aiMatch[3] ?? ''}` : ''}`,
         request,
       );
+      forwarded.headers.delete('x-mirro-user-id');
       if (!forwarded.headers.has('authorization')) {
         const cookie = request.headers.get('cookie')?.split(';')
           .map((part) => part.trim())
@@ -1221,7 +1456,17 @@ export default {
             return new Response('Invalid origin', { status: 403 });
           }
           forwarded.headers.set('authorization', `Bearer ${token}`);
+        } else {
+          const user = await sessionUser(request, env);
+          if (!user) return new Response('Unauthorized', { status: 401 });
+          if (request.method !== 'GET' && request.headers.get('origin') !== url.origin) {
+            return new Response('Invalid origin', { status: 403 });
+          }
+          forwarded.headers.set('x-mirro-user-id', user.id);
         }
+      }
+      if (forwarded.headers.has('authorization') && env.EVAL_ENABLED !== 'true') {
+        return new Response('Not found', { status: 404 });
       }
       if (request.method === 'POST' && !aiMatch[2]) {
         if (!env.AI_QUEUE || !env.AI || !env.AI_MODEL) {
@@ -1251,12 +1496,12 @@ export default {
         headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
       });
     }
-    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|objects(?:\/[a-f0-9-]{36})?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
+    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|auth|objects(?:\/[a-f0-9-]{36})?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?|members(?:\/[a-f0-9-]{36})?|invitations(?:\/[a-f0-9-]{36})?)$/);
     if (match) {
-      if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
       const id = boardId(env.BOARDS, match[1]);
       if (!id) return new Response('Not found', { status: 404 });
       const forwarded = new Request(`https://board.internal/${match[2]}`, request);
+      forwarded.headers.delete('x-mirro-user-id');
       if (!forwarded.headers.has('authorization')) {
         const cookie = request.headers.get('cookie')?.split(';')
           .map((part) => part.trim())
@@ -1268,7 +1513,18 @@ export default {
             return new Response('Invalid origin', { status: 403 });
           }
           forwarded.headers.set('authorization', `Bearer ${token}`);
+        } else {
+          const user = await sessionUser(request, env);
+          if (!user) return new Response('Unauthorized', { status: 401 });
+          if ((request.method !== 'GET' || match[2] === 'sync') &&
+            request.headers.get('origin') !== url.origin) {
+            return new Response('Invalid origin', { status: 403 });
+          }
+          forwarded.headers.set('x-mirro-user-id', user.id);
         }
+      }
+      if (forwarded.headers.has('authorization') && env.EVAL_ENABLED !== 'true') {
+        return new Response('Not found', { status: 404 });
       }
       const response = await env.BOARDS.get(id).fetch(forwarded);
       if (response.status === 101) return response;
