@@ -2,7 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type Konva from 'konva';
 import { Ellipse, Group, Layer, Line, Rect, Stage, Text, Transformer } from 'react-konva';
 import * as Y from 'yjs';
-import { maxContentRequestBytes, objectTypes, readObjects, versionLimitError, type BoardObject } from '../shared/board';
+import {
+  commentLimitError, isBoardComment, maxCommentBytes, maxContentRequestBytes, objectTypes,
+  readObjects, versionLimitError, type BoardComment, type BoardObject,
+} from '../shared/board';
 import AiPanel from './AiPanel';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingObject } from './pending';
@@ -21,6 +24,22 @@ const capacityPendingError = "A saved change would exceed the board's 7 MiB limi
 
 function isRole(value: unknown): value is Role {
   return value === 'owner' || value === 'editor' || value === 'commenter' || value === 'viewer';
+}
+
+async function fetchComments(
+  session: Session, objectId: string, signal?: AbortSignal,
+): Promise<BoardComment[]> {
+  const response = await fetch(`/api/boards/${session.board}/objects/${objectId}/comments`, {
+    headers: { 'x-mirro-identity': session.userId },
+    signal,
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const value: unknown = await response.json();
+  if (!value || typeof value !== 'object' || !('comments' in value) ||
+    !Array.isArray(value.comments) || !value.comments.every(isBoardComment)) {
+    throw new Error('Invalid comment thread');
+  }
+  return value.comments;
 }
 
 function isVersion(value: unknown): value is Version {
@@ -167,6 +186,10 @@ export function App() {
   const [objectText, setObjectText] = useState('');
   const [objectType, setObjectType] = useState<BoardObject['type']>('sticky');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [comments, setComments] = useState<BoardComment[]>([]);
+  const [commentText, setCommentText] = useState('');
+  const [commentsBusy, setCommentsBusy] = useState(false);
+  const [commentsError, setCommentsError] = useState('');
   const [interacting, setInteracting] = useState(false);
   const [pendingGeometry, setPendingGeometry] = useState<GeometryChange | null>(null);
   const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
@@ -175,6 +198,7 @@ export function App() {
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
   const pendingGeometryRef = useRef<GeometryChange | null>(null);
+  const selectedConfirmedId = objects.some((object) => object.id === selectedId) ? selectedId : null;
 
   useEffect(() => {
     try {
@@ -519,6 +543,29 @@ export function App() {
     return () => controller.abort();
   }, [session, status]);
 
+  useEffect(() => {
+    setCommentText('');
+    if (!session || !selectedConfirmedId) {
+      setComments([]);
+      setCommentsBusy(false);
+      setCommentsError('');
+      return;
+    }
+    const controller = new AbortController();
+    setCommentsBusy(true);
+    setCommentsError('');
+    void fetchComments(session, selectedConfirmedId, controller.signal).then((value) => {
+      if (!controller.signal.aborted) setComments(value);
+    }).catch((cause) => {
+      if (controller.signal.aborted) return;
+      console.error('Unable to load comments', cause);
+      setCommentsError('Unable to load comments. Refresh the thread to retry.');
+    }).finally(() => {
+      if (!controller.signal.aborted) setCommentsBusy(false);
+    });
+    return () => controller.abort();
+  }, [session, selectedConfirmedId]);
+
   async function openBoard(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError('');
@@ -656,6 +703,10 @@ export function App() {
     setError('');
     setViewport({ x: 0, y: 0, scale: 1 });
     setSelectedId(null);
+    setComments([]);
+    setCommentText('');
+    setCommentsBusy(false);
+    setCommentsError('');
     setInteracting(false);
     pendingGeometryRef.current = null;
     setPendingGeometry(null);
@@ -756,6 +807,59 @@ export function App() {
     }
   }
 
+  async function refreshComments() {
+    if (!session || !selectedConfirmedId) return;
+    setCommentsBusy(true);
+    setCommentsError('');
+    try {
+      setComments(await fetchComments(session, selectedConfirmedId));
+    } catch (cause) {
+      console.error('Unable to refresh comments', cause);
+      setCommentsError('Unable to refresh comments.');
+    } finally {
+      setCommentsBusy(false);
+    }
+  }
+
+  async function addComment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!session || !selectedConfirmedId || !commentText.trim()) return;
+    setCommentsBusy(true);
+    setCommentsError('');
+    try {
+      const response = await fetch(
+        `/api/boards/${session.board}/objects/${selectedConfirmedId}/comments`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-mirro-identity': session.userId,
+          },
+          body: JSON.stringify({ text: commentText.trim() }),
+        },
+      );
+      if (response.status === 413 && await response.text() === 'Comment exceeds 4 KiB') {
+        setCommentsError('Comment exceeds 4 KiB. Shorten it and try again.');
+        return;
+      }
+      if (response.status === 507 && await response.text() === commentLimitError) {
+        setCommentsError(commentLimitError);
+        return;
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const value: unknown = await response.json();
+      if (!isBoardComment(value)) throw new Error('Invalid comment acknowledgement');
+      setComments((current) => [...current, value].sort((a, b) =>
+        a.created_at - b.created_at || a.id.localeCompare(b.id)));
+      setCommentText('');
+    } catch (cause) {
+      console.error('Unable to save comment', cause);
+      setCommentsError('Could not confirm the comment. Refresh the thread before retrying.');
+    } finally {
+      setCommentsBusy(false);
+    }
+  }
+
   const savedIds = new Set(objects.map((object) => object.id));
   const visibleObjects = objects.concat(
     pending.filter((item) => !savedIds.has(item.id)).map((item) => ({ id: item.id, ...item.input })),
@@ -849,6 +953,40 @@ export function App() {
                 {!canEditObjects && <small>Read only</small>}
                 {pendingGeometry && <small>Saving object change…</small>}
               </p>
+            )}
+            {selectedObject && savedIds.has(selectedObject.id) && (
+              <section className="comments" aria-label="Object comments">
+                <h2>Object comments <span>{comments.length}</span></h2>
+                <ul className="comment-list">
+                  {comments.map((comment) => (
+                    <li key={comment.id}>
+                      <p>{comment.text}</p>
+                      <small>{comment.author_role} · {comment.author_id.slice(-8)}</small>
+                    </li>
+                  ))}
+                </ul>
+                {!comments.length && !commentsBusy && <p>No comments yet.</p>}
+                {session.role !== 'viewer' ? (
+                  <form className="form" onSubmit={addComment}>
+                    <label>
+                      Comment
+                      <input
+                        value={commentText}
+                        onChange={(event) => setCommentText(event.target.value)}
+                        maxLength={maxCommentBytes}
+                        required
+                      />
+                    </label>
+                    <button type="submit" disabled={commentsBusy || status !== 'Connected' || !commentText.trim()}>
+                      Add comment
+                    </button>
+                  </form>
+                ) : <p>Viewer access is read only.</p>}
+                <button type="button" disabled={commentsBusy || status !== 'Connected'} onClick={() => void refreshComments()}>
+                  Refresh comments
+                </button>
+                {commentsError && <p className="error" aria-live="polite">{commentsError}</p>}
+              </section>
             )}
             <AiPanel
               key={`${session.board}:${session.userId}`}

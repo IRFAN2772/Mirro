@@ -2,9 +2,9 @@
 
 Mirro is an early prototype of a collaborative whiteboard. The current stage
 provides an evaluation-only board preview, object APIs, server-side role checks,
-pan and zoom, online object selection, movement and resizing, cursors, and live
-updates from a per-board Yjs document. Preview cursors show evaluation roles
-rather than user names.
+object comment threads, pan and zoom, online object selection, movement and
+resizing, cursors, and live updates from a per-board Yjs document. Preview
+cursors and comments show evaluation roles rather than user names.
 
 ## Run locally
 
@@ -65,11 +65,25 @@ The browser tests use the locally installed Chrome.
 
 This is not yet a production application. GitHub sign-in, workspaces, sharing,
 text editing, per-user undo and redo, connector attachments, frame grouping,
-automatic history checkpoints, comments, and exports are not implemented.
+automatic history checkpoints, comment deletion or editing, and exports are not
+implemented.
 The preview can create all six basic object types offline, but cannot edit,
 move or resize existing objects offline.
 Browser edits use the object API; WebSockets deliver server document updates
-and ephemeral cursor presence.
+and ephemeral cursor presence. Object comments are stored in the board's
+Durable Object, bounded to 500 comments per board and 4 KiB per comment.
+Authenticated owners, editors, and commenters can add comments; viewers can
+read them but cannot write. The server rechecks the token's current board role
+for every request.
+
+Mention parsing, mention notifications, and unread state are not implemented.
+Evaluation access has one role token per board and exposes no member directory
+or stable human user identity, so resolving mentions and maintaining safe
+per-user unread state would require real identity and membership infrastructure.
+The approved architecture names D1 for comment and notification state, but no D1
+binding is available in this repository. This local vertical slice therefore
+stores comments in the same board Durable Object that authorizes the request;
+moving them to D1 requires an audited cross-store write and recovery design.
 
 The experimental AI facilitator can request clustering, diagrams and summaries
 through asynchronous jobs, and authorized editors can selectively undo results

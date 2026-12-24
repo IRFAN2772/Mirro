@@ -3,7 +3,10 @@ import * as Y from 'yjs';
 export const objectTypes = ['sticky', 'rect', 'ellipse', 'text', 'connector', 'frame'] as const;
 export const maxContentRequestBytes = 256 * 1024;
 export const maxNamedVersions = 10;
+export const maxCommentBytes = 4 * 1024;
+export const maxBoardComments = 500;
 export const versionLimitError = `Board has reached the ${maxNamedVersions}-version limit`;
+export const commentLimitError = `Board has reached the ${maxBoardComments}-comment limit`;
 
 export type BoardObject = {
   id: string;
@@ -16,6 +19,26 @@ export type BoardObject = {
 };
 
 export type ObjectInput = Omit<BoardObject, 'id'>;
+
+export type BoardComment = {
+  id: string;
+  object_id: string;
+  text: string;
+  author_id: string;
+  author_role: 'owner' | 'editor' | 'commenter';
+  created_at: number;
+};
+
+export function isBoardComment(value: unknown): value is BoardComment {
+  return !!value && typeof value === 'object' &&
+    'id' in value && typeof value.id === 'string' &&
+    'object_id' in value && typeof value.object_id === 'string' &&
+    'text' in value && typeof value.text === 'string' &&
+    'author_id' in value && typeof value.author_id === 'string' &&
+    'author_role' in value &&
+    (value.author_role === 'owner' || value.author_role === 'editor' || value.author_role === 'commenter') &&
+    'created_at' in value && typeof value.created_at === 'number' && Number.isFinite(value.created_at);
+}
 
 export function isObjectInput(value: unknown): value is ObjectInput {
   if (!value || typeof value !== 'object') return false;

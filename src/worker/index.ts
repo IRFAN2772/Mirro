@@ -1,8 +1,8 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
 import {
-  isObjectInput, maxContentRequestBytes, maxNamedVersions, readObjects, versionLimitError,
-  type BoardObject, type ObjectInput,
+  commentLimitError, isObjectInput, maxBoardComments, maxCommentBytes, maxContentRequestBytes,
+  maxNamedVersions, readObjects, versionLimitError, type BoardComment, type BoardObject, type ObjectInput,
 } from '../shared/board';
 import {
   aiProvider, buildPrompt, maxAiInputBytes, parseAiResult, validateAiCreateInput,
@@ -306,6 +306,61 @@ export class Board extends DurableObject<Env> {
     if (url.pathname === '/auth' && request.method === 'GET') return Response.json({ role, user_id: identity });
     if (url.pathname.startsWith('/ai')) {
       return this.handleAi(request, url, identity, role);
+    }
+    const commentMatch = url.pathname.match(
+      /^\/objects\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/comments$/,
+    );
+    if (commentMatch && (request.method === 'GET' || request.method === 'POST')) {
+      if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
+        return new Response('Object not found', { status: 404 });
+      }
+      if (request.method === 'GET') {
+        const comments = await this.listRecords<BoardComment>(`comment:${commentMatch[1]}:`);
+        return Response.json({
+          comments: comments.sort((a, b) =>
+            a.created_at - b.created_at || a.id.localeCompare(b.id)),
+        });
+      }
+      if (role === 'viewer') return new Response('Forbidden', { status: 403 });
+      let value: unknown;
+      try {
+        const body = await readContentRequest(request);
+        if (body.tooLarge) return new Response('Comment request exceeds 256 KiB', { status: 413 });
+        value = body.value;
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+        throw error;
+      }
+      if (!value || typeof value !== 'object' || !('text' in value) ||
+        typeof value.text !== 'string' || !value.text.trim()) {
+        return new Response('Invalid comment', { status: 400 });
+      }
+      const text = value.text.trim();
+      if (new TextEncoder().encode(text).byteLength > maxCommentBytes) {
+        return new Response('Comment exceeds 4 KiB', { status: 413 });
+      }
+      return this.serialize(async () => {
+        const currentRole = await this.ctx.storage.get<Role>(identity);
+        if (currentRole !== 'owner' && currentRole !== 'editor' && currentRole !== 'commenter') {
+          return new Response('Forbidden', { status: 403 });
+        }
+        if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
+          return new Response('Object not found', { status: 404 });
+        }
+        if ((await this.listRecords<BoardComment>('comment:')).length >= maxBoardComments) {
+          return new Response(commentLimitError, { status: 507 });
+        }
+        const comment: BoardComment = {
+          id: crypto.randomUUID(),
+          object_id: commentMatch[1],
+          text,
+          author_id: identity,
+          author_role: currentRole,
+          created_at: Date.now(),
+        };
+        await this.ctx.storage.put(`comment:${comment.object_id}:${comment.id}`, comment);
+        return Response.json(comment, { status: 201 });
+      });
     }
     if (url.pathname === '/sync' && request.method === 'GET') {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
@@ -1251,7 +1306,7 @@ export default {
         headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
       });
     }
-    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|objects(?:\/[a-f0-9-]{36})?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
+    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|objects(?:\/[a-f0-9-]{36}(?:\/comments)?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
     if (match) {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
       const id = boardId(env.BOARDS, match[1]);
