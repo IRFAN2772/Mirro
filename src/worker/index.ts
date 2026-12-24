@@ -4,9 +4,16 @@ import {
   isObjectInput, maxContentRequestBytes, maxNamedVersions, readObjects, versionLimitError,
   type BoardObject, type ObjectInput,
 } from '../shared/board';
+import {
+  aiProvider, buildPrompt, maxAiInputBytes, parseAiResult, validateAiCreateInput,
+  type AiCreateInput, type AiOperation, type AiResult, type ClusterResult,
+} from './ai';
 
-type Env = {
+export type Env = {
   BOARDS: DurableObjectNamespace<Board>;
+  AI_QUEUE?: Pick<Queue<AiQueueMessage>, 'send'>;
+  AI?: { run(model: string, inputs: Record<string, unknown>): Promise<unknown> };
+  AI_MODEL?: string;
   EVAL_ENABLED: string;
   EVAL_SESSION_LIMIT: string;
   EVAL_SESSION_RATE_LIMITER: RateLimit;
@@ -17,6 +24,43 @@ type CreateIntent = { actor: string; input: string };
 type Presence = { id: string; identity: string; role: Role; x?: number; y?: number };
 type Version = { id: string; name: string; created_at: number; state: Uint8Array };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
+type AiState = 'queued' | 'running' | 'applying' | 'complete' | 'failed';
+type AiFailure = { code: string; message: string };
+type AiJob = {
+  id: string;
+  operation: AiOperation;
+  state: AiState;
+  actor_id: string;
+  actor_role: Role;
+  request: AiCreateInput;
+  provider: typeof aiProvider;
+  created_at: number;
+  updated_at: number;
+  outbox_attempts: number;
+  next_delivery_at: number;
+  processing_attempts: number;
+  processing_token?: string;
+  source_objects: BoardObject[];
+  source_fingerprint: string;
+  failure?: AiFailure;
+  result?: AiResult;
+  changes?: AiChange[];
+  skipped?: string[];
+  undone_at?: number;
+};
+type PublicAiJob = Omit<AiJob,
+  'actor_id' | 'actor_role' | 'source_objects' | 'source_fingerprint' | 'request' | 'result' |
+  'changes' | 'processing_token' | 'outbox_attempts' | 'next_delivery_at'> & {
+  disclosure: string;
+  change_count: number;
+};
+type AiQueueMessage = { board_id: string; job_id: string };
+type AiChange =
+  | {
+    kind: 'field'; id: string; field: 'position'; before: { x: number; y: number };
+    after_revision: number; lifecycle_revision: number;
+  }
+  | { kind: 'created'; id: string; revisions: Record<string, number> };
 
 const updatesPerSnapshot = 100;
 const maxBoardStateBytes = 7 * 1024 * 1024;
@@ -27,6 +71,14 @@ const evaluationQuotaUnavailable = {
   'retry-after': '60',
 };
 const updateKey = (index: number) => `update:${index.toString().padStart(3, '0')}`;
+const aiJobKey = (id: string) => `ai-job:${id}`;
+const aiFields = ['type', 'position', 'w', 'h', 'text'] as const;
+type AiField = typeof aiFields[number] | 'deleted';
+const aiOutboxRetryMs = 30_000;
+const maxAiOutboxRetryMs = 15 * 60_000;
+const maxAiOutboxAttempts = 6;
+const aiProcessingLeaseMs = 5 * 60_000;
+const maxAiProcessingAttempts = 3;
 
 function evaluationSessionLimit(value: unknown): number | null {
   if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null;
@@ -60,6 +112,61 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   text.insert(0, input.text);
 }
 
+class InvalidRevisionMetadata extends Error {}
+
+function objectRevision(object: Y.Map<unknown>, field: AiField): number {
+  const revisions = object.get('revisions');
+  if (revisions === undefined) return 0;
+  if (!revisions || typeof revisions !== 'object' || Array.isArray(revisions)) {
+    throw new InvalidRevisionMetadata('Malformed board revision metadata');
+  }
+  for (const [key, value] of Object.entries(revisions)) {
+    if (![...aiFields, 'deleted'].includes(key as AiField) ||
+      typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new InvalidRevisionMetadata('Malformed board revision metadata');
+    }
+  }
+  if (!(field in revisions)) return 0;
+  const revision = revisions[field as keyof typeof revisions];
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
+    throw new InvalidRevisionMetadata('Malformed board revision metadata');
+  }
+  return revision;
+}
+
+function markObjectChanged(object: Y.Map<unknown>, field: AiField): number {
+  const stored = object.get('revisions');
+  const revisions: Record<string, unknown> =
+    stored && typeof stored === 'object' ? { ...stored } : {};
+  const next = objectRevision(object, field) + 1;
+  revisions[field] = next;
+  object.set('revisions', revisions);
+  return next;
+}
+
+function publicAiJob(job: AiJob): PublicAiJob {
+  const { actor_id: _actor, actor_role: _role, source_objects: _source, source_fingerprint: _fingerprint, request: _request,
+    result: _result, changes, processing_token: _token,
+    outbox_attempts: _attempts, next_delivery_at: _delivery, ...visible } = job;
+  return {
+    ...visible,
+    disclosure: `The selected or complete board content is sent to ${aiProvider}.`,
+    change_count: changes?.length ?? 0,
+  };
+}
+
+function boardFingerprint(doc: Y.Doc, ids?: string[]): string {
+  const selected = ids ? new Set(ids) : undefined;
+  const objects = readObjects(doc).filter((object) => !selected || selected.has(object.id));
+  const revisions = Object.fromEntries(objects.map((object) => {
+    const stored = doc.getMap<Y.Map<unknown>>('objects').get(object.id);
+    return [object.id, stored ? Object.fromEntries(
+      [...aiFields, 'deleted'].map((field) => [field, objectRevision(stored, field as AiField)]),
+    ) : {}];
+  }));
+  return JSON.stringify([objects, revisions]);
+}
+
 async function readContentRequest(request: Request): Promise<{ tooLarge: true } | { tooLarge: false; value: unknown }> {
   if (!request.body) return { tooLarge: false, value: await request.json() };
   const reader = request.body.getReader();
@@ -77,6 +184,70 @@ async function readContentRequest(request: Request): Promise<{ tooLarge: true } 
     text += decoder.decode(chunk.value, { stream: true });
   }
   return { tooLarge: false, value: JSON.parse(text + decoder.decode()) };
+}
+
+async function internalAi(
+  env: Env, boardId: string, action: string, jobId: string, body?: unknown,
+): Promise<Response> {
+  const id = boardId.match(/^[a-f0-9]{64}$/) ? env.BOARDS.idFromString(boardId) : null;
+  if (!id) return new Response('Invalid board ID', { status: 400 });
+  return env.BOARDS.get(id).fetch(`https://board.internal/internal/ai/${action}/${jobId}`, {
+    method: 'POST',
+    ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  });
+}
+
+export async function processAiQueueMessage(env: Env, message: AiQueueMessage): Promise<void> {
+  if (!message || typeof message !== 'object' || typeof message.board_id !== 'string' ||
+    typeof message.job_id !== 'string' || !/^[a-f0-9-]{36}$/.test(message.job_id)) {
+    throw new Error('Invalid AI queue message');
+  }
+  const prepared = await internalAi(env, message.board_id, 'prepare', message.job_id);
+  if (prepared.status === 204) return;
+  if (!prepared.ok) throw new Error(`Unable to prepare AI job: ${prepared.status}`);
+  const preparation = await prepared.json<{
+    operation: AiOperation; prompt: string; processing_token: string;
+  }>();
+  if (!isAiPreparation(preparation)) throw new Error('AI job preparation was invalid');
+  if (!env.AI || !env.AI_MODEL) {
+    const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
+      code: 'provider_unavailable', message: 'Workers AI is not configured for this deployment',
+      processing_token: preparation.processing_token,
+    });
+    if (!failed.ok) throw new Error(`Unable to persist AI configuration failure: ${failed.status}`);
+    return;
+  }
+  let output: unknown;
+  try {
+    output = await env.AI.run(env.AI_MODEL, {
+      messages: [{ role: 'user', content: preparation.prompt }],
+      response_format: { type: 'json_object' },
+      max_tokens: 4096,
+    });
+  } catch (error) {
+    console.error('Workers AI provider request failed', error);
+    const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
+      code: 'provider_error',
+      message: 'Workers AI request failed',
+      processing_token: preparation.processing_token,
+    });
+    if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
+    return;
+  }
+  const applied = await internalAi(env, message.board_id, 'apply', message.job_id, {
+    processing_token: preparation.processing_token,
+    result: output,
+  });
+  if (!applied.ok) throw new Error(`Unable to apply AI job: ${applied.status}`);
+}
+
+function isAiPreparation(value: unknown): value is {
+  operation: AiOperation; prompt: string; processing_token: string;
+} {
+  return !!value && typeof value === 'object' && 'operation' in value &&
+    (value.operation === 'cluster' || value.operation === 'diagram' || value.operation === 'summary') &&
+    'prompt' in value && typeof value.prompt === 'string' &&
+    'processing_token' in value && typeof value.processing_token === 'string';
 }
 
 export class Board extends DurableObject<Env> {
@@ -119,6 +290,9 @@ export class Board extends DurableObject<Env> {
       });
       return Response.json(Object.fromEntries(tokens.map(({ role, token }) => [`${role}_token`, token])));
     }
+    if (url.hostname === 'board.internal' && url.pathname.startsWith('/internal/ai/')) {
+      return this.handleInternalAi(request, url);
+    }
 
     const authorization = request.headers.get('authorization');
     const match = authorization?.match(/^Bearer (.+)$/i);
@@ -130,6 +304,9 @@ export class Board extends DurableObject<Env> {
       return new Response('Board identity changed', { status: 403 });
     }
     if (url.pathname === '/auth' && request.method === 'GET') return Response.json({ role, user_id: identity });
+    if (url.pathname.startsWith('/ai')) {
+      return this.handleAi(request, url, identity, role);
+    }
     if (url.pathname === '/sync' && request.method === 'GET') {
       if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         return new Response('WebSocket required', { status: 426 });
@@ -226,6 +403,409 @@ export class Board extends DurableObject<Env> {
     return this.serialize(() => this.mutate(id, Boolean(objectMatch), input, identity, intent !== null, recovery === 'true'));
   }
 
+  private async handleAi(
+    request: Request, url: URL, identity: string, role: Role,
+  ): Promise<Response> {
+    const jobMatch = url.pathname.match(/^\/ai\/([a-f0-9-]{36})(\/undo)?$/);
+    if (url.pathname === '/ai' && request.method === 'POST') {
+      if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
+      const id = request.headers.get('idempotency-key');
+      if (!id || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) {
+        return new Response('Invalid idempotency key', { status: 400 });
+      }
+      let body: unknown;
+      try {
+        const parsed = await readContentRequest(request);
+        if (parsed.tooLarge) return new Response('AI request exceeds 256 KiB', { status: 413 });
+        body = parsed.value;
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+        throw error;
+      }
+      const input = validateAiCreateInput(body);
+      if (!input) return new Response('Invalid AI request or missing provider disclosure consent', { status: 400 });
+      return this.serialize(async () => {
+        const existing = await this.ctx.storage.get<AiJob>(aiJobKey(id));
+        const serializedRequest = JSON.stringify(input);
+        if (existing) {
+          if (existing.actor_id !== identity || JSON.stringify(existing.request) !== serializedRequest) {
+            return new Response('Idempotency key already used', { status: 409 });
+          }
+          return Response.json(publicAiJob(existing), { status: 200 });
+        }
+        const objects = readObjects(this.doc);
+        let source = objects;
+        if (input.operation === 'cluster') {
+          const selected = new Set(input.selected_ids);
+          source = objects.filter((object) => selected.has(object.id));
+          if (source.length !== selected.size || source.some((object) => object.type !== 'sticky')) {
+            return new Response('All selected objects must exist and be stickies', { status: 409 });
+          }
+        }
+        const prompt = buildPrompt(input.operation, source, input);
+        if (new TextEncoder().encode(prompt).byteLength > maxAiInputBytes) {
+          return new Response('AI input exceeds 64 KiB', { status: 413 });
+        }
+        const now = Date.now();
+        let sourceFingerprint: string;
+        try {
+          sourceFingerprint = boardFingerprint(
+            this.doc, input.operation === 'cluster' ? input.selected_ids : undefined,
+          );
+        } catch (error) {
+          if (error instanceof InvalidRevisionMetadata) {
+            return new Response('Board revision metadata is uncertain; AI operation rejected', { status: 409 });
+          }
+          throw error;
+        }
+        const job: AiJob = {
+          id, operation: input.operation, state: 'queued', actor_id: identity, actor_role: role,
+          request: input, provider: aiProvider, created_at: now, updated_at: now, source_objects: source,
+          source_fingerprint: sourceFingerprint,
+          outbox_attempts: 0,
+          next_delivery_at: now + aiOutboxRetryMs,
+          processing_attempts: 0,
+        };
+        await this.armAiAlarm(job.next_delivery_at);
+        await this.ctx.storage.put(aiJobKey(id), job);
+        return Response.json(publicAiJob(job), { status: 202 });
+      });
+    }
+    if (!jobMatch) return new Response('Not found', { status: 404 });
+    if (request.method === 'GET' && !jobMatch[2]) {
+      const job = await this.ctx.storage.get<AiJob>(aiJobKey(jobMatch[1]));
+      return job ? Response.json(publicAiJob(job)) : new Response('AI job not found', { status: 404 });
+    }
+    if (request.method === 'POST' && jobMatch[2] === '/undo') {
+      if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
+      return this.serialize(() => this.undoAi(jobMatch[1]));
+    }
+    return new Response('Not found', { status: 404 });
+  }
+
+  private async handleInternalAi(request: Request, url: URL): Promise<Response> {
+    const match = url.pathname.match(/^\/internal\/ai\/(prepare|apply|fail)\/([a-f0-9-]{36})$/);
+    if (!match || request.method !== 'POST') return new Response('Not found', { status: 404 });
+    let body: unknown;
+    try {
+      body = request.body ? await request.json() : {};
+    } catch (error) {
+      if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+      throw error;
+    }
+    if (match[1] === 'prepare') return this.serialize(async () => {
+      const job = await this.ctx.storage.get<AiJob>(aiJobKey(match[2]));
+      if (!job) return new Response('AI job not found', { status: 404 });
+      if (job.state === 'complete' || job.state === 'failed') return new Response(null, { status: 204 });
+      if (job.state === 'running' || job.state === 'applying') return new Response(null, { status: 204 });
+      if (job.processing_attempts >= maxAiProcessingAttempts) {
+        return this.failAiJob(job, {
+          code: 'processing_exhausted',
+          message: 'AI processing exceeded the bounded retry budget',
+        });
+      }
+      const currentRole = await this.ctx.storage.get<Role>(job.actor_id);
+      if (currentRole !== 'owner' && currentRole !== 'editor') {
+        return this.failAiJob(job, { code: 'permission_revoked', message: 'AI initiator no longer has edit access' });
+      }
+      const running: AiJob = {
+        ...job, state: 'running', processing_attempts: job.processing_attempts + 1,
+        processing_token: crypto.randomUUID(), next_delivery_at: Date.now() + aiProcessingLeaseMs,
+        updated_at: Date.now(),
+      };
+      await this.armAiAlarm(running.next_delivery_at);
+      await this.ctx.storage.put(aiJobKey(job.id), running);
+      return Response.json({
+        operation: job.operation,
+        prompt: buildPrompt(job.operation, job.source_objects, job.request),
+        processing_token: running.processing_token,
+      });
+    });
+    if (match[1] === 'fail') {
+      if (!body || typeof body !== 'object' || !('code' in body) || typeof body.code !== 'string' ||
+        !('message' in body) || typeof body.message !== 'string') {
+        return new Response('Invalid AI failure', { status: 400 });
+      }
+      const failure = { code: body.code.slice(0, 80), message: body.message.slice(0, 500) };
+      return this.serialize(async () => {
+        const job = await this.ctx.storage.get<AiJob>(aiJobKey(match[2]));
+        if (!job) return new Response('AI job not found', { status: 404 });
+        if (job.state === 'complete' || job.state === 'failed') return new Response(null, { status: 204 });
+        if (job.state !== 'running' || !('processing_token' in body) ||
+          body.processing_token !== job.processing_token) {
+          return new Response(null, { status: 204 });
+        }
+        return this.failAiJob(job, failure);
+      });
+    }
+    return this.serialize(async () => {
+      const job = await this.ctx.storage.get<AiJob>(aiJobKey(match[2]));
+      if (!job) return new Response('AI job not found', { status: 404 });
+      if (job.state === 'complete' || job.state === 'failed') return new Response(null, { status: 204 });
+      if (job.state !== 'running' || !body || typeof body !== 'object' ||
+        !('processing_token' in body) || !('result' in body) ||
+        body.processing_token !== job.processing_token) {
+        return new Response(null, { status: 204 });
+      }
+      const currentRole = await this.ctx.storage.get<Role>(job.actor_id);
+      if (currentRole !== 'owner' && currentRole !== 'editor') {
+        return this.failAiJob(job, { code: 'permission_revoked', message: 'AI initiator no longer has edit access' });
+      }
+      const selectedIds = job.request.operation === 'cluster' ? job.request.selected_ids : [];
+      const result = parseAiResult(job.operation, body.result, selectedIds);
+      if (!result) {
+        return this.failAiJob(job, { code: 'invalid_output', message: 'Provider output did not match the required schema' });
+      }
+      const applying: AiJob = { ...job, state: 'applying', updated_at: Date.now() };
+      await this.armAiAlarm(applying.next_delivery_at);
+      await this.ctx.storage.put(aiJobKey(job.id), applying);
+      return this.applyAi(applying, result);
+    });
+  }
+
+  private async failAiJob(job: AiJob, failure: AiFailure): Promise<Response> {
+    const failed: AiJob = { ...job, state: 'failed', failure, updated_at: Date.now() };
+    await this.armAiAlarm(job.next_delivery_at);
+    await this.ctx.storage.put(aiJobKey(job.id), failed);
+    await this.armAiAlarmFromJobs();
+    return new Response(null, { status: 204 });
+  }
+
+  private async armAiAlarm(deadline: number): Promise<void> {
+    const scheduled = await this.ctx.storage.getAlarm();
+    if (scheduled === null || deadline < scheduled) {
+      await this.ctx.storage.setAlarm(Math.max(deadline, Date.now() + 1));
+    }
+  }
+
+  private async armAiAlarmFromJobs(excludeId?: string): Promise<number | null> {
+    const jobs = await this.listRecords<AiJob>('ai-job:');
+    const pending = jobs.filter((job) => job.id !== excludeId &&
+      (job.state === 'queued' || job.state === 'running' || job.state === 'applying'));
+    if (!pending.length) return null;
+    const deadline = Math.min(...pending.map((job) => job.next_delivery_at));
+    await this.armAiAlarm(deadline);
+    return deadline;
+  }
+
+  async alarm(): Promise<void> {
+    const deliveries = await this.serialize(() => this.runAiAlarmTransitions());
+    for (const delivery of deliveries) {
+      if (!this.env.AI_QUEUE) {
+        console.error('Queued AI job cannot be delivered because AI_QUEUE is unavailable', delivery.job_id);
+        continue;
+      }
+      try {
+        await this.env.AI_QUEUE.send(delivery);
+      } catch (error) {
+        console.error('AI outbox delivery failed; retry is durably scheduled', error);
+      }
+    }
+  }
+
+  private async runAiAlarmTransitions(): Promise<AiQueueMessage[]> {
+    const jobs = await this.listRecords<AiJob>('ai-job:');
+    const now = Date.now();
+    const deliveries: AiQueueMessage[] = [];
+    for (const job of jobs) {
+      if ((job.state !== 'queued' && job.state !== 'running' && job.state !== 'applying') ||
+        job.next_delivery_at > now) continue;
+      if ((job.state === 'running' || job.state === 'applying') &&
+        job.processing_attempts >= maxAiProcessingAttempts) {
+        await this.failAiJob(job, {
+          code: 'processing_exhausted',
+          message: 'AI processing did not complete after the bounded retry budget',
+        });
+        continue;
+      }
+      if (job.state === 'queued' && job.outbox_attempts >= maxAiOutboxAttempts) {
+        await this.failAiJob(job, {
+          code: 'queue_delivery_exhausted',
+          message: 'AI queue delivery did not begin processing after the bounded retry budget',
+        });
+        continue;
+      }
+      const attempts = job.outbox_attempts + 1;
+      const delayed: AiJob = {
+        ...job,
+        state: job.state === 'running' || job.state === 'applying' ? 'queued' : job.state,
+        outbox_attempts: attempts,
+        next_delivery_at: now + Math.min(aiOutboxRetryMs * (2 ** Math.min(attempts - 1, 5)), maxAiOutboxRetryMs),
+        updated_at: now,
+      };
+      const remainingDeadline = jobs
+        .filter((candidate) => candidate.id !== job.id &&
+          (candidate.state === 'queued' || candidate.state === 'running' || candidate.state === 'applying'))
+        .map((candidate) => candidate.next_delivery_at);
+      await this.armAiAlarm(Math.min(delayed.next_delivery_at, ...remainingDeadline));
+      await this.ctx.storage.put(aiJobKey(job.id), delayed);
+      deliveries.push({ board_id: this.ctx.id.toString(), job_id: job.id });
+    }
+    await this.armAiAlarmFromJobs();
+    return deliveries;
+  }
+
+  private async applyAi(job: AiJob, result: AiResult): Promise<Response> {
+    const ids = job.operation === 'cluster' ? job.source_objects.map((object) => object.id) : undefined;
+    let currentFingerprint: string;
+    try {
+      currentFingerprint = boardFingerprint(this.doc, ids);
+    } catch (error) {
+      if (error instanceof InvalidRevisionMetadata) {
+        return this.failAiJob(job, {
+          code: 'uncertain_attribution', message: 'Board revision metadata is malformed',
+        });
+      }
+      throw error;
+    }
+    if (currentFingerprint !== job.source_fingerprint) {
+      return this.failAiJob(job, {
+        code: 'stale_input', message: 'The source board content changed while the AI job was running',
+      });
+    }
+    const candidate = new Y.Doc();
+    Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
+    const changes: AiChange[] = [];
+    const candidateObjects = candidate.getMap<Y.Map<unknown>>('objects');
+    const existing = readObjects(candidate);
+    const left = existing.length ? Math.min(...existing.map((object) => object.x)) : 0;
+    const top = existing.length ? Math.min(...existing.map((object) => object.y)) : 0;
+    const addCreated = (id: string, input: ObjectInput): void => {
+      addObject(candidate, id, input);
+      const object = candidateObjects.get(id);
+      if (!object) throw new Error('Created AI object disappeared');
+      const revisions: Record<string, number> = {};
+      for (const field of aiFields) revisions[field] = markObjectChanged(object, field);
+      revisions.deleted = objectRevision(object, 'deleted');
+      changes.push({ kind: 'created', id, revisions });
+    };
+    candidate.transact(() => {
+      if (job.operation === 'cluster') {
+        if (!('themes' in result)) throw new Error('AI operation result mismatch');
+        const byId = new Map(job.source_objects.map((object) => [object.id, object]));
+        let rowY = 0;
+        (result as ClusterResult).themes.forEach((theme, themeIndex) => {
+          const rowX = left;
+          const groupY = top + rowY;
+          addCreated(crypto.randomUUID(), {
+            type: 'text', x: rowX, y: groupY - 56, w: 420, h: 44, text: theme.label,
+          });
+          let offset = 0;
+          for (const id of theme.item_ids) {
+            const before = byId.get(id);
+            const object = candidateObjects.get(id);
+            if (!before || !object || object.get('deleted') === true) {
+              throw new Error('Cluster source object disappeared');
+            }
+            const x = rowX + offset;
+            const y = groupY;
+            const oldPosition = object.get('position');
+            if (!oldPosition || typeof oldPosition !== 'object' ||
+              !('x' in oldPosition) || !('y' in oldPosition) ||
+              oldPosition.x !== before.x || oldPosition.y !== before.y) {
+              throw new Error('Cluster source position changed');
+            }
+            object.set('position', { x, y });
+            const afterRevision = markObjectChanged(object, 'position');
+            changes.push({
+              kind: 'field', id, field: 'position', before: { x: before.x, y: before.y },
+              after_revision: afterRevision, lifecycle_revision: objectRevision(object, 'deleted'),
+            });
+            offset += before.w + 32;
+          }
+          rowY += 48 + Math.max(...theme.item_ids.map((id) => byId.get(id)?.h ?? 0)) + 64;
+          void themeIndex;
+        });
+        return;
+      }
+      if (job.operation === 'diagram') {
+        if (!('objects' in result)) throw new Error('AI operation result mismatch');
+        for (const object of result.objects) addCreated(crypto.randomUUID(), object);
+        return;
+      }
+      if (!('summary' in result)) throw new Error('AI operation result mismatch');
+      addCreated(crypto.randomUUID(), {
+        type: 'text', x: left, y: Math.min(top, 0) - 240, w: 720, h: 180, text: result.summary,
+      });
+      result.action_items.forEach((item, index) => addCreated(crypto.randomUUID(), {
+        type: 'sticky', x: left + (index % 3) * 260, y: Math.min(top, 0) - 20 + Math.floor(index / 3) * 180,
+        w: 240, h: 150, text: item,
+      }));
+    });
+    const complete: AiJob = {
+      ...job, state: 'complete', result, changes, updated_at: Date.now(),
+    };
+    const failure = await this.commit(candidate, { [aiJobKey(job.id)]: complete });
+    if (failure) {
+      return this.failAiJob(job, { code: 'board_limit', message: 'AI result exceeded board storage limits' });
+    }
+    return new Response(null, { status: 204 });
+  }
+
+  private async undoAi(id: string): Promise<Response> {
+    const job = await this.ctx.storage.get<AiJob>(aiJobKey(id));
+    if (!job) return new Response('AI job not found', { status: 404 });
+    if (job.state !== 'complete' || !job.changes) return new Response('AI job is not complete', { status: 409 });
+    const changes = job.changes;
+    if (job.undone_at) return Response.json({ id, status: 'undone', skipped: job.skipped ?? [] });
+    const candidate = new Y.Doc();
+    Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
+    const objects = candidate.getMap<Y.Map<unknown>>('objects');
+    const skipped: string[] = [];
+    candidate.transact(() => {
+      for (const change of changes) {
+        const object = objects.get(change.id);
+        if (!object || object.get('deleted') === true) {
+          skipped.push(`${change.id}: object was deleted or is unavailable`);
+          continue;
+        }
+        if (change.kind === 'field') {
+          let currentRevision: number;
+          let lifecycleRevision: number;
+          try {
+            currentRevision = objectRevision(object, change.field);
+            lifecycleRevision = objectRevision(object, 'deleted');
+          } catch (error) {
+            if (!(error instanceof InvalidRevisionMetadata)) throw error;
+            skipped.push(`${change.id}: revision metadata is uncertain`);
+            continue;
+          }
+          if (lifecycleRevision !== change.lifecycle_revision) {
+            skipped.push(`${change.id}: lifecycle changed after the AI operation`);
+            continue;
+          }
+          if (currentRevision !== change.after_revision) {
+            skipped.push(`${change.id}: position changed after the AI operation`);
+            continue;
+          }
+          object.set('position', change.before);
+          markObjectChanged(object, 'position');
+          continue;
+        }
+        let untouched: boolean;
+        try {
+          untouched = aiFields.every((field) => objectRevision(object, field) === change.revisions[field]) &&
+            objectRevision(object, 'deleted') === change.revisions.deleted;
+        } catch (error) {
+          if (!(error instanceof InvalidRevisionMetadata)) throw error;
+          skipped.push(`${change.id}: revision metadata is uncertain`);
+          continue;
+        }
+        if (!untouched) {
+          skipped.push(`${change.id}: created object was subsequently edited`);
+          continue;
+        }
+        object.set('deleted', true);
+        object.set('deletion_origin', 'ai-undo');
+        markObjectChanged(object, 'deleted');
+      }
+    });
+    const undone: AiJob = { ...job, undone_at: Date.now(), skipped, updated_at: Date.now() };
+    const failure = await this.commit(candidate, { [aiJobKey(id)]: undone });
+    if (failure) return failure;
+    return Response.json({ id, status: 'undone', skipped });
+  }
+
   private async reserveEvaluationSession(): Promise<Response> {
     const limit = evaluationSessionLimit(this.env.EVAL_SESSION_LIMIT);
     if (limit === null) {
@@ -312,6 +892,7 @@ export class Board extends DurableObject<Env> {
           if (object.get('deleted') !== true) {
             object.set('deleted', true);
             object.set('deletion_origin', 'restore');
+            markObjectChanged(object, 'deleted');
           }
           continue;
         }
@@ -319,22 +900,34 @@ export class Board extends DurableObject<Env> {
         if (object.get('deleted') === true) {
           object.set('deleted', false);
           object.delete('deletion_origin');
+          markObjectChanged(object, 'deleted');
         }
-        if (object.get('type') !== target.type) object.set('type', target.type);
+        if (object.get('type') !== target.type) {
+          object.set('type', target.type);
+          markObjectChanged(object, 'type');
+        }
         const position = object.get('position');
         if (!position || typeof position !== 'object' || !('x' in position) || !('y' in position)) {
           throw new Error('Invalid stored board position');
         }
         if (position.x !== target.x || position.y !== target.y) {
           object.set('position', { x: target.x, y: target.y });
+          markObjectChanged(object, 'position');
         }
-        if (object.get('w') !== target.w) object.set('w', target.w);
-        if (object.get('h') !== target.h) object.set('h', target.h);
+        if (object.get('w') !== target.w) {
+          object.set('w', target.w);
+          markObjectChanged(object, 'w');
+        }
+        if (object.get('h') !== target.h) {
+          object.set('h', target.h);
+          markObjectChanged(object, 'h');
+        }
         const text = object.get('text');
         if (!(text instanceof Y.Text)) throw new Error('Invalid stored board text');
         if (text.toString() !== target.text) {
           text.delete(0, text.length);
           text.insert(0, target.text);
+          markObjectChanged(object, 'text');
         }
       }
       for (const object of remaining.values()) addObject(candidate, object.id, object);
@@ -381,6 +974,7 @@ export class Board extends DurableObject<Env> {
           candidate.transact(() => {
             object.set('deleted', false);
             object.delete('deletion_origin');
+            markObjectChanged(object, 'deleted');
           });
           const failure = await this.commit(candidate, {});
           if (failure) return failure;
@@ -398,16 +992,29 @@ export class Board extends DurableObject<Env> {
       }
       const object = candidate.getMap<Y.Map<unknown>>('objects').get(id);
       if (!object) throw new Error('Stored board object disappeared');
-      if (fields.includes('type')) object.set('type', input.type);
-      if (fields.includes('x') || fields.includes('y')) object.set('position', { x: input.x, y: input.y });
-      if (fields.includes('w')) object.set('w', input.w);
-      if (fields.includes('h')) object.set('h', input.h);
+      if (fields.includes('type')) {
+        object.set('type', input.type);
+        markObjectChanged(object, 'type');
+      }
+      if (fields.includes('x') || fields.includes('y')) {
+        object.set('position', { x: input.x, y: input.y });
+        markObjectChanged(object, 'position');
+      }
+      if (fields.includes('w')) {
+        object.set('w', input.w);
+        markObjectChanged(object, 'w');
+      }
+      if (fields.includes('h')) {
+        object.set('h', input.h);
+        markObjectChanged(object, 'h');
+      }
       if (fields.includes('text')) {
         const text = object.get('text');
         if (!(text instanceof Y.Text)) throw new Error('Invalid stored board text');
         if (text.toString() !== input.text) {
           text.delete(0, text.length);
           text.insert(0, input.text);
+          markObjectChanged(object, 'text');
         }
       }
     });
@@ -595,6 +1202,55 @@ export default {
         },
       });
     }
+    const aiMatch = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/ai(?:\/([a-f0-9-]{36})(\/undo)?)?$/);
+    if (aiMatch) {
+      if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
+      const id = boardId(env.BOARDS, aiMatch[1]);
+      if (!id) return new Response('Not found', { status: 404 });
+      const forwarded = new Request(
+        `https://board.internal/ai${aiMatch[2] ? `/${aiMatch[2]}${aiMatch[3] ?? ''}` : ''}`,
+        request,
+      );
+      if (!forwarded.headers.has('authorization')) {
+        const cookie = request.headers.get('cookie')?.split(';')
+          .map((part) => part.trim())
+          .find((part) => part.startsWith('mirro_eval='));
+        const token = cookie?.slice('mirro_eval='.length);
+        if (token) {
+          if ((request.method !== 'GET') && request.headers.get('origin') !== url.origin) {
+            return new Response('Invalid origin', { status: 403 });
+          }
+          forwarded.headers.set('authorization', `Bearer ${token}`);
+        }
+      }
+      if (request.method === 'POST' && !aiMatch[2]) {
+        if (!env.AI_QUEUE || !env.AI || !env.AI_MODEL) {
+          return new Response('Workers AI queue is not configured for this deployment', {
+            status: 503, headers: { 'cache-control': 'no-store' },
+          });
+        }
+        const created = await env.BOARDS.get(id).fetch(forwarded);
+        if (created.status !== 202 && created.status !== 200) return created;
+        const job = await created.json<PublicAiJob>();
+        try {
+          if (job.state === 'queued') {
+            await env.AI_QUEUE.send({ board_id: aiMatch[1], job_id: job.id });
+          }
+        } catch (error) {
+          console.error('Unable to enqueue AI job', error);
+          return new Response('Unable to enqueue AI job', { status: 503, headers: { 'cache-control': 'no-store' } });
+        }
+        return Response.json(job, {
+          status: created.status, headers: { 'cache-control': 'no-store' },
+        });
+      }
+      const response = await env.BOARDS.get(id).fetch(forwarded);
+      if (response.headers.has('cache-control')) return response;
+      return new Response(response.body, {
+        status: response.status, statusText: response.statusText,
+        headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
+      });
+    }
     const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|objects(?:\/[a-f0-9-]{36})?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
     if (match) {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
@@ -622,4 +1278,15 @@ export default {
     }
     return new Response('Not found', { status: 404 });
   },
-} satisfies ExportedHandler<Env>;
+  async queue(batch: MessageBatch<AiQueueMessage>, env: Env): Promise<void> {
+    for (const message of batch.messages) {
+      try {
+        await processAiQueueMessage(env, message.body);
+        message.ack();
+      } catch (error) {
+        console.error('AI queue message requires retry', error);
+        message.retry();
+      }
+    }
+  },
+} satisfies ExportedHandler<Env, AiQueueMessage>;

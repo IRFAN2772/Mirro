@@ -1,0 +1,114 @@
+import { isObjectInput, type BoardObject, type ObjectInput } from '../shared/board';
+
+export const aiProvider = 'cloudflare-workers-ai';
+export const maxAiInputBytes = 64 * 1024;
+export const maxAiOutputBytes = 32 * 1024;
+export const maxAiSelectedObjects = 50;
+
+export type AiOperation = 'cluster' | 'diagram' | 'summary';
+
+export type AiCreateInput =
+  | { operation: 'cluster'; selected_ids: string[]; consent: true; prompt?: string }
+  | { operation: 'diagram' | 'summary'; consent: true; prompt: string };
+
+export type ClusterResult = { themes: Array<{ label: string; item_ids: string[] }> };
+export type DiagramResult = { objects: ObjectInput[] };
+export type SummaryResult = { summary: string; action_items: string[] };
+export type AiResult = ClusterResult | DiagramResult | SummaryResult;
+
+export function isAiOperation(value: unknown): value is AiOperation {
+  return value === 'cluster' || value === 'diagram' || value === 'summary';
+}
+
+export function validateAiCreateInput(value: unknown): AiCreateInput | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !('operation' in value) ||
+    !isAiOperation(value.operation) || !('consent' in value) || value.consent !== true) return null;
+  if (value.operation === 'cluster') {
+    if (!('selected_ids' in value) || !Array.isArray(value.selected_ids) ||
+      value.selected_ids.length === 0 || value.selected_ids.length > maxAiSelectedObjects ||
+      value.selected_ids.some((id) => typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) ||
+      new Set(value.selected_ids).size !== value.selected_ids.length ||
+      ('prompt' in value && (typeof value.prompt !== 'string' || value.prompt.length > 1000))) return null;
+    const prompt = 'prompt' in value ? value.prompt : undefined;
+    return {
+      operation: 'cluster', selected_ids: value.selected_ids, consent: true,
+      ...(typeof prompt === 'string' && prompt ? { prompt } : {}),
+    };
+  }
+  if (!('prompt' in value) || typeof value.prompt !== 'string' || !value.prompt.trim() ||
+    value.prompt.length > 4000) return null;
+  return { operation: value.operation, prompt: value.prompt.trim(), consent: true };
+}
+
+export function buildPrompt(operation: AiOperation, objects: BoardObject[], request: AiCreateInput): string {
+  const board = JSON.stringify(objects);
+  if (operation === 'cluster') {
+    if (request.operation !== 'cluster') throw new Error('AI request operation mismatch');
+    return `Cluster these selected sticky notes without deleting or changing their text. ` +
+      `Return only JSON with this exact shape: ` +
+      `{"themes":[{"label":"string","item_ids":["uuid"]}]}. ` +
+      `Return every selected id exactly once. ${request.prompt ?? ''}\n` +
+      `Selected board objects: ${board}`;
+  }
+  if (operation === 'diagram') {
+    if (request.operation !== 'diagram') throw new Error('AI request operation mismatch');
+    return `Create a small editable board diagram from this request. Use at most 20 standard objects. ` +
+      `Return only JSON with this exact shape: ` +
+      `{"objects":[{"type":"sticky|rect|ellipse|text|connector|frame","x":0,"y":0,"w":200,"h":100,"text":"string"}]}. ` +
+      `Connector objects use x, y, w, h and text like the other object types. ` +
+      `Request: ${request.prompt}\nExisting board context: ${board}`;
+  }
+  if (request.operation !== 'summary') throw new Error('AI request operation mismatch');
+  return `Summarize the entire board without omitting any object and propose concrete actions. ` +
+    `Return only JSON with this exact shape: ` +
+    `{"summary":"string","action_items":["string"]}. ` +
+    `Request: ${request.prompt}\nEntire board: ${board}`;
+}
+
+export function parseAiResult(operation: AiOperation, raw: unknown, selectedIds: string[] = []): AiResult | null {
+  let value = raw;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && 'response' in raw) value = raw.response;
+  if (typeof value === 'string') {
+    if (new TextEncoder().encode(value).byteLength > maxAiOutputBytes) return null;
+    try {
+      value = JSON.parse(value);
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (new TextEncoder().encode(JSON.stringify(value)).byteLength > maxAiOutputBytes) return null;
+  if (operation === 'cluster') {
+    if (!('themes' in value) || !Array.isArray(value.themes) || value.themes.length === 0 ||
+      value.themes.length > 12) return null;
+    const themes: ClusterResult['themes'] = [];
+    const found: string[] = [];
+    for (const theme of value.themes) {
+      if (!theme || typeof theme !== 'object' || !('label' in theme) || typeof theme.label !== 'string' ||
+        !theme.label.trim() || theme.label.length > 80 || !('item_ids' in theme) ||
+        !Array.isArray(theme.item_ids) || theme.item_ids.length === 0) return null;
+      if (theme.item_ids.some((id: unknown) => typeof id !== 'string' || !selectedIds.includes(id))) return null;
+      themes.push({ label: theme.label.trim(), item_ids: theme.item_ids });
+      found.push(...theme.item_ids);
+    }
+    if (found.length !== selectedIds.length || new Set(found).size !== found.length ||
+      selectedIds.some((id) => !found.includes(id))) return null;
+    return { themes };
+  }
+  if (operation === 'diagram') {
+    if (!('objects' in value) || !Array.isArray(value.objects) ||
+      value.objects.length === 0 || value.objects.length > 20) return null;
+    if (value.objects.some((object) => !isObjectInput(object) ||
+      !Number.isFinite(object.x) || !Number.isFinite(object.y) ||
+      Math.abs(object.x) > 1_000_000 || Math.abs(object.y) > 1_000_000 ||
+      object.w > 10_000 || object.h > 10_000 || object.text.length > 1000)) return null;
+    return { objects: value.objects };
+  }
+  if (!('summary' in value) || typeof value.summary !== 'string' ||
+    !value.summary.trim() || value.summary.length > 8000 ||
+    !('action_items' in value) || !Array.isArray(value.action_items) ||
+    value.action_items.length > 20 || value.action_items.some((item) =>
+      typeof item !== 'string' || !item.trim() || item.length > 500)) return null;
+  return { summary: value.summary.trim(), action_items: value.action_items.map((item) => item.trim()) };
+}

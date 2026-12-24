@@ -744,3 +744,298 @@ test('an offline tab does not confirm another tab change from a stale board', as
   await context.close();
   await owner.close();
 });
+
+test('an editor can move and an owner can resize an object for a live viewer', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: {
+    board_id: string;
+    owner_token: string;
+    editor_token: string;
+    viewer_token: string;
+  } = await response.json();
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'rect', x: 80, y: 80, w: 200, h: 120, text: 'Shared object' },
+  });
+  expect(create.ok()).toBe(true);
+  const editor = await browser.newPage();
+  const owner = await browser.newPage();
+  const viewer = await browser.newPage();
+  const editorPatches: Record<string, unknown>[] = [];
+  const ownerPatches: Record<string, unknown>[] = [];
+  await editor.route(`**/api/boards/${session.board_id}/objects/*`, async (route) => {
+    if (route.request().method() === 'PATCH') editorPatches.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  await owner.route(`**/api/boards/${session.board_id}/objects/*`, async (route) => {
+    if (route.request().method() === 'PATCH') ownerPatches.push(route.request().postDataJSON());
+    await route.continue();
+  });
+  for (const [page, token] of [
+    [editor, session.editor_token],
+    [owner, session.owner_token],
+    [viewer, session.viewer_token],
+  ] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select Shared object' }).click();
+    await expect(page.getByLabel('Selected object geometry')).toContainText('x 80, y 80, 200 × 120');
+  }
+
+  const editorCanvas = editor.locator('canvas').first();
+  const editorBounds = await editorCanvas.boundingBox();
+  if (!editorBounds) throw new Error('Editor canvas is not visible');
+  await editor.mouse.move(editorBounds.x + 150, editorBounds.y + 140);
+  await editor.mouse.down();
+  await editor.mouse.move(editorBounds.x + 210, editorBounds.y + 180, { steps: 5 });
+  await editor.mouse.up();
+  await expect(editor.getByLabel('Selected object geometry')).toContainText('x 140, y 120, 200 × 120');
+  await expect(viewer.getByLabel('Selected object geometry')).toContainText('x 140, y 120, 200 × 120');
+  expect(editorPatches).toHaveLength(1);
+  expect(Object.keys(editorPatches[0]).sort()).toEqual(['x', 'y']);
+
+  const ownerCanvas = owner.locator('canvas').first();
+  const ownerBounds = await ownerCanvas.boundingBox();
+  if (!ownerBounds) throw new Error('Owner canvas is not visible');
+  await owner.mouse.move(ownerBounds.x + 340, ownerBounds.y + 240);
+  await owner.mouse.down();
+  await owner.mouse.move(ownerBounds.x + 410, ownerBounds.y + 270, { steps: 5 });
+  await owner.mouse.up();
+  await expect(owner.getByLabel('Selected object geometry')).toContainText('x 140, y 120');
+  await expect(owner.getByLabel('Selected object geometry')).not.toContainText('200 × 120');
+  const ownerGeometry = await owner.getByLabel('Selected object geometry').textContent();
+  if (!ownerGeometry) throw new Error('Owner geometry is unavailable');
+  expect(ownerPatches).toHaveLength(1);
+  expect(Object.keys(ownerPatches[0]).sort()).toEqual(['h', 'w']);
+  await expect(viewer.getByLabel('Selected object geometry')).toHaveText(ownerGeometry);
+
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  const result: { objects: { x: number; y: number; w: number; h: number }[] } = await list.json();
+  expect(result.objects[0].x).toBeCloseTo(140, 0);
+  expect(result.objects[0].y).toBeCloseTo(120, 0);
+  expect(result.objects[0].w).toBeGreaterThan(260);
+  expect(result.objects[0].h).toBeGreaterThan(145);
+  const patchesBeforeOffline = editorPatches.length;
+  await editor.context().setOffline(true);
+  await expect(editor.getByText('Existing objects can only be moved or resized while connected.', { exact: true })).toBeVisible();
+  await editor.mouse.move(editorBounds.x + 200, editorBounds.y + 180);
+  await editor.mouse.down();
+  await editor.mouse.move(editorBounds.x + 250, editorBounds.y + 210, { steps: 3 });
+  await editor.mouse.up();
+  expect(editorPatches).toHaveLength(patchesBeforeOffline);
+  await editor.close();
+  await owner.close();
+  await viewer.close();
+});
+
+test('a delayed move does not overwrite a concurrent resize', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string; editor_token: string } = await response.json();
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    data: { type: 'rect', x: 80, y: 80, w: 200, h: 120, text: 'Concurrent object' },
+  });
+  expect(create.ok()).toBe(true);
+  const editor = await browser.newPage();
+  const owner = await browser.newPage();
+  let releaseMove!: () => void;
+  const moveGate = new Promise<void>((resolve) => { releaseMove = resolve; });
+  let moveStarted!: () => void;
+  const moveRequest = new Promise<void>((resolve) => { moveStarted = resolve; });
+  await editor.route(`**/api/boards/${session.board_id}/objects/*`, async (route) => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    moveStarted();
+    await moveGate;
+    await route.continue();
+  });
+  for (const [page, token] of [[editor, session.editor_token], [owner, session.owner_token]] as const) {
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Select Concurrent object' }).click();
+  }
+
+  const editorBounds = await editor.locator('canvas').first().boundingBox();
+  if (!editorBounds) throw new Error('Editor canvas is not visible');
+  await editor.mouse.move(editorBounds.x + 150, editorBounds.y + 140);
+  await editor.mouse.down();
+  await editor.mouse.move(editorBounds.x + 210, editorBounds.y + 180, { steps: 5 });
+  await editor.mouse.up();
+  await moveRequest;
+
+  const ownerBounds = await owner.locator('canvas').first().boundingBox();
+  if (!ownerBounds) throw new Error('Owner canvas is not visible');
+  await owner.mouse.move(ownerBounds.x + 280, ownerBounds.y + 200);
+  await owner.mouse.down();
+  await owner.mouse.move(ownerBounds.x + 350, ownerBounds.y + 230, { steps: 5 });
+  await owner.mouse.up();
+  await expect(owner.getByLabel('Selected object geometry')).not.toContainText('200 × 120');
+  releaseMove();
+
+  await expect(editor.getByLabel('Selected object geometry')).toContainText('x 140, y 120');
+  await expect.poll(async () => {
+    const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const { objects }: { objects: { x: number; y: number; w: number; h: number }[] } = await list.json();
+    return objects[0];
+  }).toMatchObject({ x: expect.closeTo(140, 0), y: expect.closeTo(120, 0), w: expect.any(Number), h: expect.any(Number) });
+  const final = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const value: { objects: { w: number; h: number }[] } = await final.json();
+  expect(value.objects[0].w).toBeGreaterThan(260);
+  expect(value.objects[0].h).toBeGreaterThan(145);
+  await editor.close();
+  await owner.close();
+});
+
+test('a concurrent resize releases a durably acknowledged move', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'rect', x: 80, y: 80, w: 200, h: 120, text: 'Observed move' },
+  });
+  expect(create.ok()).toBe(true);
+  const page = await browser.newPage();
+  let dropNextUpdate = false;
+  await page.routeWebSocket(`**/api/boards/${session.board_id}/sync`, (socket) => {
+    const server = socket.connectToServer();
+    let first = true;
+    server.onMessage((message) => {
+      if (typeof message !== 'string') {
+        if (first) first = false;
+        else if (dropNextUpdate) {
+          dropNextUpdate = false;
+          return;
+        }
+      }
+      socket.send(message);
+    });
+  });
+  let releaseResponse!: () => void;
+  const responseGate = new Promise<void>((resolve) => { releaseResponse = resolve; });
+  let committed!: () => void;
+  const commitGate = new Promise<void>((resolve) => { committed = resolve; });
+  await page.route(`**/api/boards/${session.board_id}/objects/*`, async (route) => {
+    const saved = await route.fetch();
+    committed();
+    await responseGate;
+    await route.fulfill({ response: saved });
+  });
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Select Observed move' }).click();
+  dropNextUpdate = true;
+  const bounds = await page.locator('canvas').first().boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  await page.mouse.move(bounds.x + 150, bounds.y + 140);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 200, bounds.y + 170, { steps: 5 });
+  await page.mouse.up();
+  await commitGate;
+  await expect(page.getByText('Saving object change…', { exact: true })).toBeVisible();
+  releaseResponse();
+  await expect(page.getByText('Saving object change…', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Close board' })).toBeEnabled();
+
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const object = (await list.json()).objects[0] as { id: string };
+  const resize = await request.patch(`/api/boards/${session.board_id}/objects/${object.id}`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { w: 260, h: 170 },
+  });
+  expect(resize.ok()).toBe(true);
+  await expect(page.getByText('Saving object change…', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Close board' })).toBeEnabled();
+  const final = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await final.json()).toMatchObject({ objects: [{ x: expect.any(Number), y: expect.any(Number), w: 260, h: 170 }] });
+  await page.close();
+});
+
+test('an uncertain move acknowledgement restores authoritative editing and warns', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string } = await response.json();
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Uncertain move' },
+  });
+  expect(create.ok()).toBe(true);
+  const page = await browser.newPage();
+  await page.route(`**/api/boards/${session.board_id}/objects/*`, async (route) =>
+    route.fulfill({ status: 200, json: {} }));
+  await page.goto('/');
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.editor_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Select Uncertain move' }).click();
+  const bounds = await page.locator('canvas').first().boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  await page.mouse.move(bounds.x + 150, bounds.y + 140);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 190, bounds.y + 170, { steps: 5 });
+  await page.mouse.up();
+  await expect(page.getByRole('alert')).toContainText('It may have been applied');
+  await expect(page.getByText('Saving object change…', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Close board' })).toBeEnabled();
+  await page.close();
+});
+
+test('viewers and commenters can select and pan but cannot mutate objects', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: {
+    board_id: string;
+    editor_token: string;
+    commenter_token: string;
+    viewer_token: string;
+  } = await response.json();
+  const create = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+    data: { type: 'sticky', x: 100, y: 100, w: 200, h: 120, text: 'Read only object' },
+  });
+  expect(create.ok()).toBe(true);
+
+  for (const token of [session.viewer_token, session.commenter_token]) {
+    const page = await browser.newPage();
+    let patches = 0;
+    await page.route(`**/api/boards/${session.board_id}/objects/*`, async (route) => {
+      if (route.request().method() === 'PATCH') patches++;
+      await route.continue();
+    });
+    await page.goto('/');
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Select Read only object' }).click();
+    await expect(page.getByText('Read only', { exact: true })).toBeVisible();
+    const canvas = page.locator('canvas').first();
+    const bounds = await canvas.boundingBox();
+    if (!bounds) throw new Error('Canvas is not visible');
+    await page.mouse.move(bounds.x + 170, bounds.y + 150);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 250, bounds.y + 190, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.getByLabel('Selected object geometry')).toContainText('x 100, y 100, 200 × 120');
+    expect(patches).toBe(0);
+    await page.close();
+  }
+
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  expect(await list.json()).toMatchObject({ objects: [{ x: 100, y: 100, w: 200, h: 120 }] });
+});

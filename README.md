@@ -2,8 +2,9 @@
 
 Mirro is an early prototype of a collaborative whiteboard. The current stage
 provides an evaluation-only board preview, object APIs, server-side role checks,
-pan and zoom, cursors, and live updates from a per-board Yjs document. Preview
-cursors show evaluation roles rather than user names.
+pan and zoom, online object selection, movement and resizing, cursors, and live
+updates from a per-board Yjs document. Preview cursors show evaluation roles
+rather than user names.
 
 ## Run locally
 
@@ -63,12 +64,25 @@ The browser tests use the locally installed Chrome.
 ## Current limitations
 
 This is not yet a production application. GitHub sign-in, workspaces, sharing,
-object selection and manipulation, connector attachments, frame grouping,
-automatic history checkpoints, comments, AI, and exports are not implemented.
-The preview can create all six basic object types offline, but cannot edit
-existing objects offline.
+text editing, per-user undo and redo, connector attachments, frame grouping,
+automatic history checkpoints, comments, and exports are not implemented.
+The preview can create all six basic object types offline, but cannot edit,
+move or resize existing objects offline.
 Browser edits use the object API; WebSockets deliver server document updates
 and ephemeral cursor presence.
+
+The experimental AI facilitator can request clustering, diagrams and summaries
+through asynchronous jobs, and authorized editors can selectively undo results
+using a job ID. Before sending content, the preview asks for consent to use
+Cloudflare Workers AI. A request and its retry key are saved locally for
+recovery; clearing browser storage removes them. Another editor can load a
+shared job ID to undo its changes. These flows have not been verified with a
+real model or deployed queue. AI is not configured in the default deployment;
+requests return HTTP 503. Jobs reject prompts and board input above 64 KiB
+rather than silently omitting content; large boards can therefore require
+chunking, which is not yet implemented. AI job history is currently retained
+without a limit, and recovery scans the retained history, so storage usage and
+scalability must be addressed before enabling the service publicly.
 
 After the preview shows "Offline ready", the app and board cache have been
 prepared for an offline reload. Browser storage eviction or a failed cache
