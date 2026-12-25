@@ -106,6 +106,13 @@ it('deletes and restores a shape without losing or overwriting connector attachm
   expect((await exports.default.fetch(`${endpoint}/${start}`, {
     method: 'DELETE', headers: editor, body: JSON.stringify(deletion),
   })).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${start}`, {
+    method: 'DELETE', headers: editor, body: JSON.stringify(deletion),
+  })).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${start}`, {
+    method: 'DELETE', headers: editor,
+    body: JSON.stringify({ ...deletion, expected: { ...original, text: 'different' } }),
+  })).status).toBe(409);
   const after = await list();
   expect(after.some((object) => object.id === start)).toBe(false);
   const detached = after.find((object) => object.id === arrow)!;
@@ -117,12 +124,19 @@ it('deletes and restores a shape without losing or overwriting connector attachm
   expect((await exports.default.fetch(`${endpoint}/${start}/restore`, {
     method: 'POST', headers: editor, body: JSON.stringify({ operationId }),
   })).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${start}/restore`, {
+    method: 'POST', headers: editor, body: JSON.stringify({ operationId }),
+  })).ok).toBe(true);
   expect((await list()).find((object) => object.id === arrow)).toMatchObject({ startId: start, endId: end });
 
   const operationId2 = crypto.randomUUID();
   expect((await exports.default.fetch(`${endpoint}/${start}`, {
     method: 'DELETE', headers: editor, body: JSON.stringify({ operationId: operationId2, expected: original }),
   })).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${start}/restore`, {
+    method: 'POST', headers: editor, body: JSON.stringify({ operationId }),
+  })).ok).toBe(true);
+  expect((await list()).some((object) => object.id === start)).toBe(false);
   expect((await exports.default.fetch(`${endpoint}/${arrow}`, {
     method: 'PATCH', headers: owner, body: JSON.stringify({ startId: end }),
   })).ok).toBe(true);

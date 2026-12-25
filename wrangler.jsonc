@@ -35,5 +35,32 @@
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Board"] }
-  ]
+  ],
+  "env": {
+    "evaluation": {
+      "vars": {
+        "EVAL_ENABLED": "true",
+        "EVAL_SESSION_LIMIT": "50",
+        "AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+      },
+      "ai": { "binding": "AI" },
+      "queues": {
+        "producers": [{ "binding": "AI_QUEUE", "queue": "mirro-ai-evaluation" }],
+        "consumers": [{ "queue": "mirro-ai-evaluation", "max_batch_size": 1, "max_concurrency": 1 }]
+      },
+      "d1_databases": [
+        { "binding": "DB", "database_name": "mirro-evaluation", "migrations_dir": "migrations" }
+      ],
+      "ratelimits": [
+        {
+          "name": "EVAL_SESSION_RATE_LIMITER",
+          "namespace_id": "1673379632",
+          "simple": { "limit": 60, "period": 60 }
+        }
+      ],
+      "durable_objects": {
+        "bindings": [{ "name": "BOARDS", "class_name": "Board" }]
+      }
+    }
+  }
 }

@@ -1,4 +1,4 @@
-import { isObjectInput, type BoardObject, type ObjectInput } from '../shared/board';
+import { architectureKinds, isObjectInput, type ArchitectureKind, type BoardObject, type ObjectInput } from '../shared/board';
 
 export const aiProvider = 'cloudflare-workers-ai';
 export const maxAiInputBytes = 64 * 1024;
@@ -14,7 +14,10 @@ export type AiCreateInput =
   | { operation: 'diagram' | 'summary'; consent: true; prompt: string };
 
 export type ClusterResult = { themes: Array<{ label: string; item_ids: string[] }> };
-export type DiagramResult = { objects: ObjectInput[] };
+export type DiagramResult = { objects: ObjectInput[] } | {
+  nodes: Array<{ id: string; label: string; kind: ArchitectureKind }>;
+  edges: Array<{ from: string; to: string; label: string }>;
+};
 export type SummaryResult = { summary: string; action_items: string[] };
 export type AiResult = ClusterResult | DiagramResult | SummaryResult;
 
@@ -58,10 +61,16 @@ export function buildPrompt(operation: AiOperation, objects: BoardObject[], requ
   }
   if (operation === 'diagram') {
     if (request.operation !== 'diagram') throw new Error('AI request operation mismatch');
-    return `Create a small editable board diagram from this request. Use at most 20 standard objects. ` +
-      `Return only JSON with this exact shape: ` +
-      `{"objects":[{"type":"sticky|rect|ellipse|text|connector|frame","x":0,"y":0,"w":200,"h":100,"text":"string"}]}. ` +
-      `Connector objects use x, y, w, h and text like the other object types. ` +
+    return `Design an accurate, editable architecture diagram for the request. ` +
+      `Return only JSON: {"nodes":[{"id":"browser","label":"Browser","kind":"client"}],` +
+      `"edges":[{"from":"browser","to":"api","label":"Request"}]}. ` +
+      `List nodes in logical order, starting with the user or entry point. ` +
+      `Use unique short IDs and kinds client, service, database, gateway, or queue. ` +
+      `Every edge must reference two different node IDs and show the actual direction of data flow. ` +
+      `Use brief labels and represent important conditional paths and responses, including cache hits, ` +
+      `misses and cache updates when requested. Do not invent components or connections. ` +
+      `Combine multiple operations in the same direction into one edge label. ` +
+      `Use at most 12 nodes and at most 20 total nodes and edges. ` +
       `Request: ${request.prompt}\nExisting board context: ${board}`;
   }
   if (request.operation !== 'summary') throw new Error('AI request operation mismatch');
@@ -224,6 +233,29 @@ export function parseAiResult(operation: AiOperation, raw: unknown, selectedIds:
     return { themes };
   }
   if (operation === 'diagram') {
+    if ('nodes' in value || 'edges' in value) {
+      if (!('nodes' in value) || !Array.isArray(value.nodes) || !value.nodes.length || value.nodes.length > 12 ||
+        !('edges' in value) || !Array.isArray(value.edges) ||
+        value.nodes.length + value.edges.length > 20 || (value.nodes.length > 1 && !value.edges.length)) return null;
+      const nodes: Extract<DiagramResult, { nodes: unknown }>['nodes'] = [];
+      const ids = new Set<string>();
+      for (const node of value.nodes) {
+        if (!node || typeof node !== 'object' || typeof node.id !== 'string' ||
+          !/^[a-zA-Z0-9_-]{1,32}$/.test(node.id) || ids.has(node.id) ||
+          typeof node.label !== 'string' || !node.label.trim() || node.label.length > 80 ||
+          !architectureKinds.some((kind) => kind === node.kind)) return null;
+        ids.add(node.id);
+        nodes.push({ id: node.id, label: node.label.trim(), kind: node.kind });
+      }
+      const edges: Extract<DiagramResult, { edges: unknown }>['edges'] = [];
+      for (const edge of value.edges) {
+        if (!edge || typeof edge !== 'object' || typeof edge.from !== 'string' || typeof edge.to !== 'string' ||
+          !ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to ||
+          typeof edge.label !== 'string' || edge.label.length > 120) return null;
+        edges.push({ from: edge.from, to: edge.to, label: edge.label.trim() });
+      }
+      return { nodes, edges };
+    }
     if (!('objects' in value) || !Array.isArray(value.objects) ||
       value.objects.length === 0 || value.objects.length > 20) return null;
     if (value.objects.some((object) => !isObjectInput(object) ||

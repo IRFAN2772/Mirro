@@ -134,18 +134,76 @@ function isRestore(value: unknown): value is Restore {
 }
 
 function applyPendingObjects(objects: BoardObject[], pending: PendingObject[]): BoardObject[] {
+  if (!pending.length) return objects;
   const visible = [...objects];
+  const detached = new Map<string, string>();
   for (const change of pending) {
     if (change.kind === 'create') {
       if (!visible.some((object) => object.id === change.id)) {
         visible.push({ id: change.id, ...change.input });
       }
+    } else if (change.kind === 'delete') {
+      const index = visible.findIndex((object) => object.id === change.objectId);
+      if (index !== -1) {
+        const byId = new Map(visible.map((object) => [object.id, object]));
+        for (let position = 0; position < visible.length; position++) {
+          const other = visible[position];
+          if (other.id === change.objectId) continue;
+          const updated = { ...other };
+          if (other.type === 'connector' &&
+            (other.startId === change.objectId || other.endId === change.objectId)) {
+            const [x1, y1, x2, y2] = connectorPoints(other, byId);
+            if (other.startId === change.objectId) {
+              delete updated.startId;
+              updated.startPoint = { x: x1, y: y1 };
+              detached.set(`${other.id}:startId`, change.operationId);
+            }
+            if (other.endId === change.objectId) {
+              delete updated.endId;
+              updated.endPoint = { x: x2, y: y2 };
+              detached.set(`${other.id}:endId`, change.operationId);
+            }
+          }
+          if (other.frameId === change.objectId) {
+            delete updated.frameId;
+            detached.set(`${other.id}:frameId`, change.operationId);
+          }
+          visible[position] = updated;
+        }
+        visible.splice(index, 1);
+      }
+    } else if (change.kind === 'restore') {
+      if (!visible.some((object) => object.id === change.objectId)) visible.push(change.object);
+      for (let position = 0; position < visible.length; position++) {
+        const other = visible[position];
+        const updated = { ...other };
+        for (const field of ['startId', 'endId', 'frameId'] as const) {
+          const marker = `${other.id}:${field}`;
+          if (detached.get(marker) !== change.operationId || updated[field] ||
+            (field === 'frameId' ? change.object.type !== 'frame' : other.type !== 'connector')) continue;
+          updated[field] = change.objectId;
+          if (field === 'startId') delete updated.startPoint;
+          if (field === 'endId') delete updated.endPoint;
+          detached.delete(marker);
+        }
+        visible[position] = updated;
+      }
     } else {
       const index = visible.findIndex((object) => object.id === change.objectId);
-      if (index !== -1) visible[index] = { ...visible[index], ...change.input };
+      if (index !== -1) visible[index] = change.kind === 'text'
+        ? { ...visible[index], text: change.input.text }
+        : { ...visible[index], ...change.input };
     }
   }
   return visible;
+}
+
+function canQueueOfflineUndo(entry: UndoEntry | undefined): boolean {
+  if (!entry) return false;
+  if (entry.kind === 'lifecycle') return true;
+  const fields = Object.keys(entry.before);
+  return fields.length > 0 && (fields.every((field) => ['x', 'y', 'w', 'h'].includes(field)) ||
+    (fields.length === 1 && fields[0] === 'text'));
 }
 
 async function fetchHistory(session: Session, signal?: AbortSignal): Promise<History> {
@@ -329,6 +387,7 @@ export function App() {
   const [cursors, setCursors] = useState<Record<string, Cursor>>({});
   const [pending, setPending] = useState<PendingObject[]>([]);
   const [history, setHistory] = useState<History>({ versions: [], restores: [] });
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [historyError, setHistoryError] = useState('');
   const [historyBusy, setHistoryBusy] = useState(false);
   const [versionName, setVersionName] = useState('');
@@ -380,7 +439,7 @@ export function App() {
   const textDraftRevision = useRef(0);
 
   useEffect(() => {
-    const selected = objects.find((object) => object.id === selectedId);
+    const selected = applyPendingObjects(objects, pending).find((object) => object.id === selectedId);
     if (textEditingId.current !== selectedId) {
       textEditingId.current = selectedId;
       textDirty.current = false;
@@ -392,7 +451,7 @@ export function App() {
       textBase.current = selected?.text ?? '';
       setSelectedText(selected?.text ?? '');
     }
-  }, [objects, selectedId]);
+  }, [objects, pending, selectedId]);
   const selectedConfirmedId = objects.some((object) => object.id === selectedId) ? selectedId : null;
 
   useEffect(() => {
@@ -503,8 +562,12 @@ export function App() {
         if (typeof event.data === 'string') {
           try {
             const value: unknown = JSON.parse(event.data);
-            if (!value || typeof value !== 'object' || !('type' in value) ||
-              !('id' in value) || typeof value.id !== 'string') throw new Error('Invalid presence');
+            if (!value || typeof value !== 'object' || !('type' in value)) throw new Error('Invalid presence');
+            if (value.type === 'history-changed') {
+              setHistoryRevision((current) => current + 1);
+              return;
+            }
+            if (!('id' in value) || typeof value.id !== 'string') throw new Error('Invalid presence');
             const id = value.id;
             if (value.type === 'leave') {
               setCursors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)));
@@ -690,7 +753,15 @@ export function App() {
       if (!message || message === oversizedPendingError || message === capacityPendingError) return pendingError ?? '';
       return message;
     });
-    const item = pending.find((change) => !change.sent && !rejectedPending.current.has(change.id));
+    const blockedTargets = new Set<string>();
+    const item = pending.find((change) => {
+      const target = change.kind === 'create' ? change.id : change.objectId;
+      if (rejectedPending.current.has(change.id)) {
+        blockedTargets.add(target);
+        return false;
+      }
+      return !change.sent && !blockedTargets.has(target);
+    });
     if (!item) return;
     let active = true;
     let retry: number | undefined;
@@ -699,16 +770,21 @@ export function App() {
       try {
         const path = item.kind === 'create'
           ? `/api/boards/${session.board}/objects`
-          : `/api/boards/${session.board}/objects/${item.objectId}`;
+          : `/api/boards/${session.board}/objects/${item.objectId}${item.kind === 'restore' ? '/restore' : ''}`;
         const response = await fetch(path, {
-          method: item.kind === 'create' ? 'POST' : 'PATCH',
+          method: item.kind === 'create' || item.kind === 'restore' ? 'POST'
+            : item.kind === 'delete' ? 'DELETE' : 'PATCH',
           headers: {
             'content-type': 'application/json',
             'idempotency-key': item.id,
             'x-mirro-identity': session.userId,
             'x-mirro-recover': 'true',
+            ...(item.kind === 'edit' && item.expected
+              ? { 'x-mirro-expected': JSON.stringify(item.expected) } : {}),
           },
-          body: JSON.stringify(item.input),
+          body: JSON.stringify(item.kind === 'delete'
+            ? { operationId: item.operationId, expected: item.object }
+            : item.kind === 'restore' ? { operationId: item.operationId } : item.input),
           signal: controller.signal,
         });
         if (response.status === 413 || response.status === 507) {
@@ -730,8 +806,14 @@ export function App() {
           const conflict = response.status === 409
             ? await response.clone().json().catch(() => null) as { code?: unknown } | null
             : null;
-          const message = item.kind === 'edit' && conflict?.code === 'edit_target_unavailable'
+          const textConflict = item.kind === 'text' && response.status === 409
+            ? await response.clone().text() : '';
+          const message = item.kind !== 'create' && conflict?.code === 'edit_target_unavailable'
             ? 'A saved edit conflicts with the restored board because its object no longer exists. It remains on this device.'
+            : textConflict === 'Conflicting text edit'
+              ? 'A saved text edit overlaps another editor’s change. It remains on this device and was not applied.'
+              : item.kind === 'delete' || item.kind === 'restore'
+                ? 'A saved object action conflicts with the board. It remains on this device and was not applied.'
             : 'A saved change was rejected by the server. It remains on this device and was not applied.';
           rejectedPending.current.set(item.id, message);
           setError(message);
@@ -750,7 +832,7 @@ export function App() {
           if (current) savePending(session, { ...current, sent: true });
         } else {
           removePending(session, item.id);
-          setObjects((current) => current.map((object) =>
+          if (item.kind === 'edit') setObjects((current) => current.map((object) =>
             object.id === item.objectId ? { ...object, ...item.input } : object));
         }
         setPending(readPending(session));
@@ -774,6 +856,7 @@ export function App() {
     if (!session || status !== 'Connected') return;
     const controller = new AbortController();
     void fetchHistory(session, controller.signal).then((value) => {
+      if (controller.signal.aborted) return;
       setHistory(value);
       setHistoryError('');
     }).catch((cause) => {
@@ -782,7 +865,7 @@ export function App() {
       setHistoryError('Unable to load version history.');
     });
     return () => controller.abort();
-  }, [session, status]);
+  }, [session, status, historyRevision]);
 
   function openAccountBoard(boardId: string, role: Role, userId: string, name?: string) {
     if (session?.board === boardId && session.userId === userId) return;
@@ -912,7 +995,12 @@ export function App() {
         return null;
       }
       savePending(session, item);
-      localCreations.current.add(item.id);
+      if (status === 'Offline') {
+        setUndoStack((stack) => [...stack.slice(-49), {
+          kind: 'lifecycle', action: 'create', object: { id: item.id, ...item.input },
+        }]);
+        setRedoStack([]);
+      } else localCreations.current.add(item.id);
       setPending((current) => [...current, item]);
       return item.id;
     } catch (cause) {
@@ -955,10 +1043,42 @@ export function App() {
     id: string, patch: ObjectPatch, expected?: ObjectPatch, record = true,
     editBase?: string, draftRevision?: number,
   ) {
-    const current = objects.find((object) => object.id === id);
+    const current = applyPendingObjects(objects, pending).find((object) => object.id === id);
     if (!current) return false;
     if (!session || session.role === 'commenter' || session.role === 'viewer') return false;
     if (status !== 'Connected' || !navigator.onLine) {
+      if (status === 'Offline' && localReady && typeof patch.text === 'string' &&
+        Object.keys(patch).length === 1) {
+        const input = { text: patch.text, text_base: editBase ?? current.text };
+        if (new TextEncoder().encode(JSON.stringify(input)).byteLength > maxContentRequestBytes) {
+          setError('The object update exceeds the 256 KiB server limit.');
+          return false;
+        }
+        try {
+          const item: PendingObject = {
+            kind: 'text', id: crypto.randomUUID(), objectId: id, input, sent: false,
+            createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)),
+          };
+          savePending(session, item);
+          setPending((items) => [...items, item]);
+          if (textEditingId.current === id && textDraftRevision.current === draftRevision) {
+            textDirty.current = false;
+            textBase.current = patch.text;
+          }
+          if (record) {
+            setUndoStack((stack) => [...stack.slice(-49), {
+              kind: 'patch', id, before: { text: current.text }, after: patch,
+            }]);
+            setRedoStack([]);
+          }
+          setError('');
+          return true;
+        } catch (cause) {
+          console.error('Unable to save object text locally', cause);
+          setError('Unable to save this text change locally. Reconnect and try again.');
+          return false;
+        }
+      }
       setError('Existing objects can only be edited while connected. Reconnect before editing them.');
       return false;
     }
@@ -1082,8 +1202,57 @@ export function App() {
     }
   }
 
+  function queueOfflineGeometry(id: string, patch: ObjectPatch, expected: ObjectPatch): boolean {
+    if (!session || !localReady) return false;
+    const input: PendingGeometry = {};
+    const base: PendingGeometry = {};
+    for (const field of ['x', 'y', 'w', 'h'] as const) {
+      if (!(field in patch)) continue;
+      const value = patch[field];
+      const previous = expected[field];
+      if (typeof value !== 'number' || typeof previous !== 'number') {
+        setError('This object change cannot be undone offline. Reconnect and try again.');
+        return false;
+      }
+      input[field] = value;
+      base[field] = previous;
+    }
+    try {
+      const item: PendingObject = {
+        kind: 'edit', id: crypto.randomUUID(), objectId: id, input, expected: base, sent: false,
+        createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)),
+      };
+      savePending(session, item);
+      setPending((items) => [...items, item]);
+      setError('');
+      return true;
+    } catch (cause) {
+      console.error('Unable to save undo locally', cause);
+      setError('Unable to save this undo locally. Reconnect and try again.');
+      return false;
+    }
+  }
+
   async function setDeleted(object: BoardObject, deleted: boolean, operationId: string): Promise<boolean> {
-    if (!session || lifecycleBusyRef.current || pendingGeometryRef.current || pending.length) return false;
+    if (!session || lifecycleBusyRef.current || pendingGeometryRef.current) return false;
+    if (status === 'Offline' && localReady) {
+      try {
+        const item: PendingObject = {
+          kind: deleted ? 'delete' : 'restore', id: crypto.randomUUID(), objectId: object.id,
+          object, operationId, sent: false,
+          createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)),
+        };
+        savePending(session, item);
+        setPending((items) => [...items, item]);
+        setError('');
+        return true;
+      } catch (cause) {
+        console.error('Unable to save object action locally', cause);
+        setError('Unable to save this object action locally. Reconnect and try again.');
+        return false;
+      }
+    }
+    if (pending.length) return false;
     if (status !== 'Connected' || !navigator.onLine) {
       setError('Reconnect and sync pending changes before deleting or restoring an object.');
       return false;
@@ -1117,9 +1286,9 @@ export function App() {
   }
 
   async function deleteSelected() {
-    const object = objects.find((item) => item.id === selectedId);
+    const object = applyPendingObjects(objects, pending).find((item) => item.id === selectedId);
     if (!object || !session || (session.role !== 'owner' && session.role !== 'editor')) return;
-    if (pending.length) { setError('Wait for pending changes to sync before deleting an object.'); return; }
+    if (pending.length && status !== 'Offline') { setError('Wait for pending changes to sync before deleting an object.'); return; }
     if (textDirty.current && textEditingId.current === object.id) {
       setError('Save the object text before deleting it.');
       return;
@@ -1134,10 +1303,19 @@ export function App() {
 
   async function undo() {
     const entry = undoStack.at(-1);
-    if (!entry || pending.length) return;
+    if (status === 'Offline' && entry && !canQueueOfflineUndo(entry)) {
+      setError('This object change cannot be undone offline. Reconnect and try again.');
+      return;
+    }
+    if (!entry || (pending.length && !(status === 'Offline' && canQueueOfflineUndo(entry)))) return;
     let result: UndoEntry = entry;
     if (entry.kind === 'patch') {
-      if (!await commitObjectPatch(entry.id, entry.before, entry.after, false)) return;
+      const textOnly = Object.keys(entry.before).length === 1 && typeof entry.before.text === 'string' &&
+        typeof entry.after.text === 'string';
+      if (status === 'Offline' && !textOnly) {
+        if (!canQueueOfflineUndo(entry) || !queueOfflineGeometry(entry.id, entry.before, entry.after)) return;
+      } else if (!await commitObjectPatch(entry.id, entry.before, textOnly ? undefined : entry.after, false,
+        textOnly ? entry.after.text : undefined)) return;
     } else if (entry.action === 'create') {
       const operationId = crypto.randomUUID();
       if (!await setDeleted(entry.object, true, operationId)) return;
@@ -1151,10 +1329,19 @@ export function App() {
 
   async function redo() {
     const entry = redoStack.at(-1);
-    if (!entry || pending.length) return;
+    if (status === 'Offline' && entry && !canQueueOfflineUndo(entry)) {
+      setError('This object change cannot be redone offline. Reconnect and try again.');
+      return;
+    }
+    if (!entry || (pending.length && !(status === 'Offline' && canQueueOfflineUndo(entry)))) return;
     let result: UndoEntry = entry;
     if (entry.kind === 'patch') {
-      if (!await commitObjectPatch(entry.id, entry.after, entry.before, false)) return;
+      const textOnly = Object.keys(entry.after).length === 1 && typeof entry.before.text === 'string' &&
+        typeof entry.after.text === 'string';
+      if (status === 'Offline' && !textOnly) {
+        if (!canQueueOfflineUndo(entry) || !queueOfflineGeometry(entry.id, entry.after, entry.before)) return;
+      } else if (!await commitObjectPatch(entry.id, entry.after, textOnly ? undefined : entry.before, false,
+        textOnly ? entry.before.text : undefined)) return;
     } else if (entry.action === 'delete') {
       const operationId = crypto.randomUUID();
       if (!await setDeleted(entry.object, true, operationId)) return;
@@ -1239,15 +1426,8 @@ export function App() {
     return true;
   }
 
-  async function refreshHistory() {
-    if (!session) return;
-    try {
-      setHistory(await fetchHistory(session));
-      setHistoryError('');
-    } catch (cause) {
-      console.error('Unable to refresh version history', cause);
-      setHistoryError('Unable to refresh version history.');
-    }
+  function refreshHistory() {
+    setHistoryRevision((current) => current + 1);
   }
 
   async function saveVersion(event: FormEvent<HTMLFormElement>) {
@@ -1275,7 +1455,7 @@ export function App() {
         throw new Error('Invalid version acknowledgement');
       }
       setVersionName('');
-      await refreshHistory();
+      refreshHistory();
     } catch (cause) {
       console.error('Unable to confirm version save', cause);
       setHistoryError('Could not confirm version save. Refresh history before retrying.');
@@ -1302,7 +1482,7 @@ export function App() {
       if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string') {
         throw new Error('Invalid restore acknowledgement');
       }
-      await refreshHistory();
+      refreshHistory();
     } catch (cause) {
       console.error('Unable to confirm version restore', cause);
       setHistoryError('Could not confirm restore. Refresh the board and history before retrying.');
@@ -1325,7 +1505,7 @@ export function App() {
       if (!value || typeof value !== 'object' || !('id' in value) || value.id !== version.id) {
         throw new Error('Invalid deletion acknowledgement');
       }
-      await refreshHistory();
+      refreshHistory();
     } catch (cause) {
       console.error('Unable to confirm version deletion', cause);
       setHistoryError('Could not confirm version deletion. Refresh history before retrying.');
@@ -1440,6 +1620,8 @@ export function App() {
   const selectedObject = visibleObjects.find((object) => object.id === selectedId);
   const selectedGeometry = selectedObject;
   const canEditObjects = session?.role === 'owner' || session?.role === 'editor';
+  const undoEntry = undoStack.at(-1);
+  const redoEntry = redoStack.at(-1);
   const { width, height } = size;
   const evaluation = session?.userId.startsWith('token:');
   const showAll = evaluation && drawer === 'comments';
@@ -1643,7 +1825,9 @@ export function App() {
                         setSelectedText(event.target.value);
                       }} />
                     </label>
-                    <button type="submit" disabled={!!pendingGeometry || status !== 'Connected'}>Save text</button>
+                    <button type="submit" disabled={!localReady || !!pendingGeometry ||
+                      (status !== 'Connected' && status !== 'Offline') ||
+                      (status === 'Connected' && pending.length > 0)}>Save text</button>
                     {selectedObject.type === 'rect' && <label>Card type
                       <select value={selectedObject.architectureKind ?? ''} disabled={!!pendingGeometry || status !== 'Connected'}
                         onChange={(event) => void commitObjectPatch(selectedObject.id, {
@@ -1861,11 +2045,16 @@ export function App() {
               ))}
               <hr />
               <button type="button" aria-label="Undo" title="Undo" onClick={() => void undo()}
-                disabled={!undoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}><Undo2 size={17} /></button>
+                disabled={!undoStack.length || !!pendingGeometry || lifecycleBusy ||
+                  (status === 'Offline' && !canQueueOfflineUndo(undoEntry)) ||
+                  (!!pending.length && !(status === 'Offline' && canQueueOfflineUndo(undoEntry)))}><Undo2 size={17} /></button>
               <button type="button" aria-label="Redo" title="Redo" onClick={() => void redo()}
-                disabled={!redoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}><Redo2 size={17} /></button>
+                disabled={!redoStack.length || !!pendingGeometry || lifecycleBusy ||
+                  (status === 'Offline' && !canQueueOfflineUndo(redoEntry)) ||
+                  (!!pending.length && !(status === 'Offline' && canQueueOfflineUndo(redoEntry)))}><Redo2 size={17} /></button>
               {selectedObject && <button type="button" aria-label="Delete selected object" title="Delete selected object"
-                disabled={!savedIds.has(selectedObject.id) || !!pending.length || !!pendingGeometry || lifecycleBusy || !!textDraft}
+                disabled={!savedIds.has(selectedObject.id) || (!!pending.length && status !== 'Offline') ||
+                  !!pendingGeometry || lifecycleBusy || !!textDraft}
                 onClick={() => void deleteSelected()}><Trash2 size={17} /></button>}
             </div>
           )}

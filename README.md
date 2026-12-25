@@ -5,8 +5,9 @@ provides GitHub OAuth sessions, workspaces, private boards, server-authoritative
 board roles, revocable role-specific invitations, an evaluation preview,
 object APIs, pan and zoom, online object selection, text editing, movement and
 resizing, connector attachments, frame membership, per-user undo and redo,
-cursors, and live updates from a per-board Yjs document. Existing-object
-geometry edits are saved locally while offline and replayed after reconnect.
+cursors, and live updates from a per-board Yjs document. Object creation,
+deletion, geometry and text edits can be saved locally while offline and
+replayed after reconnect.
 The Architecture Board toolbar adds shapes, service cards and database cards.
 Use **Connect** to attach a directional arrow to two shapes. An empty board
 can be populated with an editable **API example**. Double-click an object or
@@ -14,8 +15,9 @@ arrow to edit its label. Select an
 object and press Delete (or use the Delete button) to remove it; attached
 arrows remain on the board with detached endpoints. Undo and redo cover
 creations, deletions, geometry, and text edits made during the current session.
-Text editing, deletion, and undo require a connection; queued creations and
-geometry changes must sync before deletion or undo.
+Undo and redo for creation, deletion, geometry and text are also available
+offline during the current session. Undoing other object properties requires
+a connection. The undo stack does not survive a page reload.
 The Comments drawer shows all object comments on the board. Select an object
 to highlight its comments and enable the composer. A marker on each commented
 object opens its comments. Member mentions and in-app notifications are supported.
@@ -49,7 +51,7 @@ protect against distributed abuse or bound other board operations. Keep
 evaluation disabled on public deployments until further safeguards and the
 deployment itself have been verified.
 
-Production evaluation is configured with `EVAL_SESSION_LIMIT='50'`. A
+The separate evaluation environment is configured with `EVAL_SESSION_LIMIT='50'`. A
 persistent global counter reserves a slot before board creation; once full,
 new evaluator sessions receive HTTP 507. Quota service unavailability or
 invalid configuration returns HTTP 503 instead of creating a session. Boards
@@ -76,10 +78,39 @@ reopened. Named versions are stored separately; each board may save up to 10.
 When the limit is reached, new saves receive HTTP 507 until a version is
 deleted. Existing versions are never automatically deleted, including boards
 that already have more than 10. This does not bound the number of boards,
-restore records, or total account storage.
+restore records, or total account storage. Saving, deleting, or restoring a
+version refreshes history for connected board members; reconnecting also
+reloads it.
 
 Run `npm run typecheck`, `npm test`, and `npm run test:e2e` to check the code.
-The browser tests use the locally installed Chrome.
+The browser tests use the locally installed Chrome. To run the optional
+2,000-object benchmark in PowerShell, use
+`$env:MIRRO_PERF='1'; npm run test:e2e -- performance.spec.ts`.
+
+## Separate evaluation deployment
+
+The `evaluation` Wrangler environment runs a separate Worker with its own
+Durable Objects, D1 database and AI queue. It enables the evaluator endpoints;
+the default Worker keeps them disabled. Before deployment:
+
+1. Create a separate database with `npx wrangler d1 create mirro-evaluation`.
+   Add its returned `database_id` to the `evaluation` database binding in
+   `wrangler.jsonc`; never use the production database ID.
+2. Check `npx wrangler queues list` and create `mirro-ai-evaluation` with
+   `npx wrangler queues create mirro-ai-evaluation` if it does not exist.
+3. Apply migrations with `npx wrangler d1 migrations apply mirro-evaluation --remote --env evaluation`.
+4. Run `npm run build`, then deploy with
+   `npx wrangler deploy --env evaluation --assets ./dist`.
+5. Test `POST /api/eval/session` and the authenticated board object APIs at
+   the evaluation Worker's URL. Do not share generated tokens publicly.
+
+Evaluation endpoints do not require GitHub sign-in. To test normal account
+flows in this separate environment, configure its own OAuth app callback and
+environment-specific credentials; never commit secrets. The session cap is
+durable and does not reset on redeployment. Adjust it before reaching the cap
+if the expected number of evaluation sessions requires it. This deployment is
+still public and its rate and total-session limits do not prevent all abuse.
+AI and queue usage may incur charges.
 
 ## GitHub sign-in and identity storage
 
@@ -117,9 +148,12 @@ and on focus or reconnection; board content uses the board WebSocket.
 
 This is not yet a production application. Multi-selection, automatic history checkpoints,
 comment deletion or editing, and exports are not implemented. The preview can
-move and resize existing objects offline. Existing-object geometry changes are
+move, resize, edit the text of and delete existing objects offline. These changes are
 stored per board and identity, replayed as idempotent partial updates after
-reconnect, and do not overwrite unrelated remote fields. These claims are
+reconnect, and do not overwrite unrelated remote fields. Overlapping text edits
+and deletions of remotely changed objects are rejected and remain on the
+device for recovery. Lifecycle retry receipts are retained in board storage.
+These claims are
 covered by local Worker and browser tests, not a production deployment test.
 Browser edits use the object API; WebSockets deliver server document updates
 and ephemeral cursor presence. Object comments are stored in the board's
@@ -144,8 +178,12 @@ through asynchronous jobs, and authorized editors can selectively undo results
 using a job ID. Before sending content, the preview asks for consent to use
 Cloudflare Workers AI. A request and its retry key are saved locally for
 recovery; clearing browser storage removes them. Another editor can load a
-shared job ID to undo its changes. The Worker configuration uses Workers AI and
-the `mirro-ai` queue. Before deploying it, check whether that queue already
+shared job ID to undo its changes. Diagram requests generate editable,
+connected shapes; summaries and action items are added beside existing content
+and can also be read in the AI panel. Use the board's fit control to locate
+content outside the current view. Generated diagrams and summaries can be
+inaccurate and should be reviewed. The Worker configuration uses Workers AI
+and the `mirro-ai` queue. Before deploying it, check whether that queue already
 exists with `npx wrangler queues list`, and create it if needed:
 
 ```sh
@@ -157,8 +195,8 @@ npx wrangler deploy --assets ./dist --keep-vars
 Workers AI and Queues can incur Cloudflare charges, including for AI requests
 made during local development. The configured model is
 `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Confirm account limits and pricing
-before enabling public use. These flows have not yet been verified with a real
-model and deployed queue. Non-summary jobs reject prompts and board input
+before enabling public use. The revised diagram prompt and layout are covered
+by mocked-provider tests, not yet verified with the deployed model. Non-summary jobs reject prompts and board input
 above 64 KiB rather than silently omitting content. Whole-board summaries split
 the complete board into at most 4 input chunks, each capped at 64 KiB, and use
 at most 5 model calls; over-limit summaries fail visibly before enqueueing,
@@ -169,7 +207,7 @@ scalability must be addressed before enabling the service publicly.
 After the preview shows "Offline ready", the app and board cache have been
 prepared for an offline reload. Browser storage eviction or a failed cache
 update can still prevent an offline reload. New objects and existing-object
-move/resize changes are stored locally, scoped to the board and evaluation
+move/resize, text and deletion changes are stored locally, scoped to the board and
 identity, and retried idempotently after reconnect.
 If access changes or is denied, unsent changes remain on the device and retry
 when the correct identity or access is restored.
@@ -196,7 +234,11 @@ login, list population and canvas presence took 6.35 seconds. An earlier run,
 before the request and state limits, measured 90.30 and 1.78 seconds
 respectively. These single runs are not a controlled comparison, did not
 measure complete canvas rendering or panning, and are not deployed
-performance tests. The under-two-second target is not verified.
+performance tests. A later local browser run measured 1.52 seconds from
+opening an already populated 2,000-object board to connection, object count
+and canvas paint; creating the objects took 129.69 seconds. A later run using
+the same measurement took 9.996 seconds. The under-two-second target is not
+reliably met locally and has not been verified in production.
 In a separate local Node-only Yjs simulation of 2,000 edits, encoding the full
 state on every edit took 46.42-46.50 seconds versus 37.22-37.53 seconds
 without that check. This excludes storage and network costs and does not

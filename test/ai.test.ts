@@ -88,6 +88,7 @@ async function listObjects(session: Session) {
   expect(response.status).toBe(200);
   return response.json<{ objects: Array<{
     id: string; type: string; x: number; y: number; w: number; h: number; text: string;
+    startId?: string; endId?: string; architectureKind?: string;
   }> }>();
 }
 
@@ -521,7 +522,7 @@ it('bounds provider output by UTF-8 bytes and states the exact JSON contracts', 
   })).toContain('{"themes":[{"label":"string","item_ids":["uuid"]}]}');
   expect(buildPrompt('diagram', objects, {
     operation: 'diagram', prompt: 'Flow', consent: true,
-  })).toContain('{"objects":[{');
+  })).toContain('{"nodes":[{');
   expect(buildPrompt('summary', objects, {
     operation: 'summary', prompt: 'Summary', consent: true,
   })).toContain('{"summary":"string","action_items":["string"]}');
@@ -751,6 +752,104 @@ it('applies a diagram through the authoritative board and supports shared undo',
   expect(undone.objects.map((object) => object.text)).toEqual(['Existing context']);
 });
 
+it('creates connected, editable cache-aside diagrams outside existing content and undoes them', async () => {
+  const current = await session();
+  await createSticky(current, 'Existing content');
+  const { aiEnv, messages } = aiEnvironment({
+    nodes: [
+      { id: 'browser', label: 'Browser', kind: 'client' },
+      { id: 'api', label: 'Profile API', kind: 'service' },
+      { id: 'cache', label: 'Redis', kind: 'database' },
+      { id: 'db', label: 'Database', kind: 'database' },
+    ],
+    edges: [
+      { from: 'browser', to: 'api', label: 'Get profile' },
+      { from: 'api', to: 'cache', label: 'Check or update cache' },
+      { from: 'cache', to: 'api', label: 'Hit or miss' },
+      { from: 'api', to: 'db', label: 'On cache miss' },
+      { from: 'db', to: 'api', label: 'Profile data' },
+      { from: 'api', to: 'browser', label: 'Return profile' },
+    ],
+  });
+  const job = await startAi(current, {
+    operation: 'diagram',
+    prompt: 'Browser calls profile API, check Redis, query database on miss, update Redis and return profile',
+    consent: true,
+  }, aiEnv);
+  await processAiQueueMessage(aiEnv, messages[0]);
+  const objects = (await listObjects(current)).objects;
+  const existing = objects.find((object) => object.text === 'Existing content')!;
+  const nodes = objects.filter((object) => ['Browser', 'Profile API', 'Redis', 'Database'].includes(object.text));
+  const edges = objects.filter((object) => object.type === 'connector');
+  expect(nodes).toHaveLength(4);
+  expect(edges).toHaveLength(6);
+  expect(nodes.every((node) => node.x >= existing.x + existing.w)).toBe(true);
+  expect(new Set(nodes.map((node) => `${node.x},${node.y}`)).size).toBe(nodes.length);
+  const nodeIds = new Set(nodes.map((node) => node.id));
+  expect(edges.every((edge) => edge.startId && edge.endId &&
+    nodeIds.has(edge.startId) && nodeIds.has(edge.endId))).toBe(true);
+  expect(await undoAi(current, job.id, aiEnv)).toEqual({ id: job.id, status: 'undone', skipped: [] });
+  expect((await listObjects(current)).objects.map((object) => object.text)).toEqual(['Existing content']);
+});
+
+it('keeps the main flow ordered when a response connects the last component to the first', async () => {
+  const current = await session();
+  const { aiEnv, messages } = aiEnvironment({
+    nodes: [
+      { id: 'browser', label: 'Browser', kind: 'client' },
+      { id: 'api', label: 'API', kind: 'service' },
+      { id: 'cache', label: 'Redis', kind: 'database' },
+      { id: 'db', label: 'Database', kind: 'database' },
+    ],
+    edges: [
+      { from: 'browser', to: 'api', label: 'Request' },
+      { from: 'api', to: 'cache', label: 'Lookup' },
+      { from: 'cache', to: 'db', label: 'Miss' },
+      { from: 'db', to: 'browser', label: 'Response' },
+    ],
+  });
+  await startAi(current, { operation: 'diagram', prompt: 'Show the request and response flow', consent: true }, aiEnv);
+  await processAiQueueMessage(aiEnv, messages[0]);
+  const objects = (await listObjects(current)).objects;
+  const positions = ['Browser', 'API', 'Redis', 'Database']
+    .map((label) => objects.find((object) => object.text === label)!.x);
+  expect(positions[0]).toBeLessThan(positions[1]);
+  expect(positions[1]).toBeLessThan(positions[2]);
+  expect(positions[2]).toBeLessThan(positions[3]);
+});
+
+it('rejects diagram links to missing or duplicate nodes', () => {
+  const node = { id: 'api', label: 'API', kind: 'service' };
+  expect(parseAiResult('diagram', { nodes: [node, node], edges: [] })).toBeNull();
+  expect(parseAiResult('diagram', {
+    nodes: [node], edges: [{ from: 'api', to: 'missing', label: 'Request' }],
+  })).toBeNull();
+});
+
+it('keeps edited diagram connectors and their referenced nodes during AI undo', async () => {
+  const current = await session();
+  const { aiEnv, messages } = aiEnvironment({
+    nodes: [
+      { id: 'browser', label: 'Browser', kind: 'client' },
+      { id: 'api', label: 'API', kind: 'service' },
+    ],
+    edges: [{ from: 'browser', to: 'api', label: 'Request' }],
+  });
+  const job = await startAi(current, { operation: 'diagram', prompt: 'Connect browser to API', consent: true }, aiEnv);
+  await processAiQueueMessage(aiEnv, messages[0]);
+  const objects = (await listObjects(current)).objects;
+  const edge = objects.find((object) => object.type === 'connector');
+  if (!edge) throw new Error('AI connector was not created');
+  const changed = await worker.fetch(new Request(`http://mirro.test/api/boards/${current.board_id}/objects/${edge.id}`, {
+    method: 'PATCH', headers: auth(current.editor_token), body: JSON.stringify({ text: 'Updated request' }),
+  }), env);
+  expect(changed.ok).toBe(true);
+  const undo = await undoAi(current, job.id, aiEnv);
+  expect(undo.skipped).toHaveLength(3);
+  expect((await listObjects(current)).objects.map((object) => object.text))
+    .toEqual(expect.arrayContaining(['Browser', 'API', 'Updated request']));
+});
+
 it('keeps an AI-created shape when another editor connects an arrow to it', async () => {
   const current = await session();
   const other = await createSticky(current, 'Web app');
@@ -794,12 +893,41 @@ it('applies a board summary and action items through Yjs and supports shared und
   }, aiEnv);
   await processAiQueueMessage(aiEnv, messages[0]);
 
+  const status = await worker.fetch(new Request(`http://mirro.test/api/boards/${current.board_id}/ai/${job.id}`, {
+    headers: auth(current.editor_token),
+  }), aiEnv);
+  const publicJob = await status.json();
+  expect(publicJob).toMatchObject({
+    summary: { summary: 'The board covers planning.', action_items: ['Confirm owner', 'Set deadline'] },
+  });
+  expect(publicJob).not.toHaveProperty('request');
+  expect(publicJob).not.toHaveProperty('source_objects');
   const applied = await listObjects(current);
   expect(applied.objects.map((object) => object.text)).toEqual(
     expect.arrayContaining(['Planning', 'The board covers planning.', 'Confirm owner', 'Set deadline']),
   );
   expect(await undoAi(current, job.id, aiEnv)).toEqual({ id: job.id, status: 'undone', skipped: [] });
   expect((await listObjects(current)).objects.map((object) => object.text)).toEqual(['Planning']);
+});
+
+it('places long summaries and action items without overlapping existing board content or each other', async () => {
+  const current = await session();
+  await createSticky(current, 'Existing board');
+  const { aiEnv, messages } = aiEnvironment({
+    summary: 'A detailed summary of the flow. '.repeat(60),
+    action_items: Array.from({ length: 4 }, (_, index) => `Action ${index}: ${'detail '.repeat(40)}`),
+  });
+  const job = await startAi(current, { operation: 'summary', prompt: 'Summarize', consent: true }, aiEnv);
+  await processAiQueueMessage(aiEnv, messages[0]);
+  const objects = (await listObjects(current)).objects;
+  expect(objects).toHaveLength(6);
+  for (let i = 0; i < objects.length; i++) {
+    for (let j = i + 1; j < objects.length; j++) {
+      const a = objects[i], b = objects[j];
+      expect(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y).toBe(true);
+    }
+  }
+  expect(await undoAi(current, job.id, aiEnv)).toEqual({ id: job.id, status: 'undone', skipped: [] });
 });
 
 it('fails diagram generation when whole-board context changes during processing', async () => {

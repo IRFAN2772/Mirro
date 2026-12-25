@@ -71,6 +71,31 @@ test('AI content is sent only after explicit consent', async ({ page, request })
   await expect(page.getByLabel('AI attempt ID')).toHaveText(submissions[0].headers['idempotency-key']);
 });
 
+test('a completed summary remains readable after reopening the board', async ({ page, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: EvalSession = await response.json();
+  await page.route(`**/api/boards/${session.board_id}/ai`, async (route) => {
+    const id = route.request().headers()['idempotency-key'];
+    await route.fulfill({ json: {
+      ...completeJob(id),
+      summary: { summary: 'The API checks Redis before the database.', action_items: ['Add cache expiry'] },
+    } });
+  });
+  await openBoard(page, session);
+  await page.getByLabel('Action').selectOption('summary');
+  await page.getByLabel('Summary request').fill('Summarize');
+  await page.getByRole('checkbox', { name: /I consent to send the prompt and current board content/ }).check();
+  await page.getByRole('button', { name: 'Run summary' }).click();
+  await expect(page.getByText('The API checks Redis before the database.')).toBeVisible();
+  await expect(page.getByText('Add cache expiry')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  await openAiControls(page);
+  await expect(page.getByText('The API checks Redis before the database.')).toBeVisible();
+  await expect(page.getByText('Add cache expiry')).toBeVisible();
+  await expect(page.getByText(/status is being checked/)).toHaveCount(0);
+});
+
 test('ambiguous submission survives reload and retries with the same key and body', async ({ page, request }) => {
   const response = await request.post('/api/eval/session');
   const session: EvalSession = await response.json();

@@ -9,6 +9,7 @@ type AiJob = {
   provider: string;
   disclosure: string;
   change_count: number;
+  summary?: { summary: string; action_items: string[] };
   failure?: { message: string };
   skipped?: string[];
   undone_at?: number;
@@ -57,6 +58,12 @@ function isJob(value: unknown): value is AiJob {
   if ('failure' in value && value.failure !== undefined) {
     if (!value.failure || typeof value.failure !== 'object' ||
       !('message' in value.failure) || typeof value.failure.message !== 'string') return false;
+  }
+  if ('summary' in value && value.summary !== undefined) {
+    if (!value.summary || typeof value.summary !== 'object' ||
+      !('summary' in value.summary) || typeof value.summary.summary !== 'string' ||
+      !('action_items' in value.summary) || !Array.isArray(value.summary.action_items) ||
+      !value.summary.action_items.every((item: unknown) => typeof item === 'string')) return false;
   }
   return (!('skipped' in value) || value.skipped === undefined ||
     Array.isArray(value.skipped) && value.skipped.every((item) => typeof item === 'string')) &&
@@ -157,9 +164,10 @@ export default function AiPanel({
         else setPrompts((current) => ({ ...current, [body.operation]: body.prompt }));
         setAttempt(saved.attempt);
         setSubmissionUncertain(!saved.job);
-        setError(saved.job
-          ? 'Restored a saved AI job. Its status is being checked without sending board content again.'
-          : 'Restored an AI request whose submission is uncertain. Review the consent below before retrying.');
+        setError(!saved.job
+          ? 'Restored an AI request whose submission is uncertain. Review the consent below before retrying.'
+          : ['complete', 'failed'].includes(saved.job.state) ? ''
+            : 'Restored a saved AI job. Its status is being checked without sending board content again.');
       }
       setJob(saved.job ?? null);
       if (saved.job?.undone_at) {
@@ -532,6 +540,14 @@ export default function AiPanel({
                 : progressText[job.state]}
           </p>
           <p>Provider: {job.provider}. {job.disclosure}</p>
+          {job.summary && <section aria-label="AI summary">
+            <h3>Summary at time of request</h3>
+            <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{job.summary.summary}</p>
+            {job.summary.action_items.length > 0 && <>
+              <h4>Action items</h4>
+              <ul>{job.summary.action_items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+            </>}
+          </section>}
         </div>
       )}
 

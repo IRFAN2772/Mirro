@@ -71,6 +71,7 @@ type PublicAiJob = Omit<AiJob,
   'changes' | 'processing_token' | 'outbox_attempts' | 'next_delivery_at'> & {
   disclosure: string;
   change_count: number;
+  summary?: SummaryResult;
 };
 type AiQueueMessage = { board_id: string; job_id: string };
 type AiChange =
@@ -269,6 +270,8 @@ function publicAiJob(job: AiJob): PublicAiJob {
     ...visible,
     disclosure: `The selected or complete board content is sent to ${aiProvider}.`,
     change_count: changes?.length ?? 0,
+    ...(job.state === 'complete' && job.operation === 'summary' && job.result && 'summary' in job.result
+      ? { summary: job.result } : {}),
   };
 }
 
@@ -680,6 +683,7 @@ export class Board extends DurableObject<Env> {
       if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
       return this.serialize(async () => {
         const deleted = await this.ctx.storage.delete(`version:${versionMatch[1]}`);
+        if (deleted) this.broadcast(JSON.stringify({ type: 'history-changed' }));
         return deleted ? Response.json({ id: versionMatch[1] }) : new Response('Version not found', { status: 404 });
       });
     }
@@ -708,6 +712,7 @@ export class Board extends DurableObject<Env> {
         const id = crypto.randomUUID();
         const version: Version = { id, name, created_at: Date.now(), state: Y.encodeStateAsUpdate(this.doc) };
         await this.ctx.storage.put(`version:${id}`, version);
+        this.broadcast(JSON.stringify({ type: 'history-changed' }));
         return Response.json({ id });
       });
     }
@@ -1239,6 +1244,7 @@ export class Board extends DurableObject<Env> {
     const existing = readObjects(candidate);
     const left = existing.length ? Math.min(...existing.map((object) => object.x)) : 0;
     const top = existing.length ? Math.min(...existing.map((object) => object.y)) : 0;
+    const right = existing.length ? Math.max(...existing.map((object) => object.x + object.w)) + 160 : 0;
     const addCreated = (id: string, input: ObjectInput): void => {
       addObject(candidate, id, input);
       const object = candidateObjects.get(id);
@@ -1289,18 +1295,66 @@ export class Board extends DurableObject<Env> {
         return;
       }
       if (job.operation === 'diagram') {
-        if (!('objects' in result)) throw new Error('AI operation result mismatch');
-        for (const object of result.objects) addCreated(crypto.randomUUID(), object);
+        if ('objects' in result) {
+          for (const object of result.objects) addCreated(crypto.randomUUID(), object);
+          return;
+        }
+        if (!('nodes' in result)) throw new Error('AI operation result mismatch');
+        const depth = new Map<string, number>();
+        for (const node of result.nodes) {
+          // Return edges must not pull a later component ahead of the request flow.
+          const parents = result.edges.filter((edge) => edge.to === node.id && depth.has(edge.from));
+          depth.set(node.id, parents.length ? Math.max(...parents.map((edge) => depth.get(edge.from)! + 1)) : 0);
+        }
+        const columns = new Map<number, typeof result.nodes>();
+        for (const node of result.nodes) {
+          const column = depth.get(node.id) ?? 0;
+          columns.set(column, [...(columns.get(column) ?? []), node]);
+        }
+        const nodes = new Map<string, { id: string; x: number; y: number }>();
+        for (const [column, group] of columns) {
+          group.forEach((node, row) => {
+            const x = right + column * 380;
+            const y = top + (row - (group.length - 1) / 2) * 200;
+            const id = crypto.randomUUID();
+            nodes.set(node.id, { id, x, y });
+            addCreated(id, { type: 'rect', x, y, w: 200, h: 80, text: node.label, architectureKind: node.kind });
+          });
+        }
+        const connections = new Map<string, { from: string; to: string; labels: string[] }>();
+        for (const edge of result.edges) {
+          const key = `${edge.from}:${edge.to}`;
+          const connection = connections.get(key) ?? { from: edge.from, to: edge.to, labels: [] };
+          if (edge.label && !connection.labels.includes(edge.label)) connection.labels.push(edge.label);
+          connections.set(key, connection);
+        }
+        for (const connection of connections.values()) {
+          const from = nodes.get(connection.from)!;
+          const to = nodes.get(connection.to)!;
+          addCreated(crypto.randomUUID(), {
+            type: 'connector', x: from.x + 100, y: from.y + 40,
+            w: Math.max(1, Math.abs(to.x - from.x)), h: Math.max(1, Math.abs(to.y - from.y)),
+            text: connection.labels.join('\n'), startId: from.id, endId: to.id,
+          });
+        }
         return;
       }
       if (!('summary' in result)) throw new Error('AI operation result mismatch');
+      const textHeight = (text: string, charsPerLine: number) => 40 + 24 * text.split('\n')
+        .reduce((lines, line) => lines + Math.max(1, Math.ceil(line.length / charsPerLine)), 0);
+      const summaryHeight = Math.max(120, textHeight(result.summary, 45));
       addCreated(crypto.randomUUID(), {
-        type: 'text', x: left, y: Math.min(top, 0) - 240, w: 720, h: 180, text: result.summary,
+        type: 'text', x: right, y: top, w: 800, h: summaryHeight, text: result.summary,
       });
-      result.action_items.forEach((item, index) => addCreated(crypto.randomUUID(), {
-        type: 'sticky', x: left + (index % 3) * 260, y: Math.min(top, 0) - 20 + Math.floor(index / 3) * 180,
-        w: 240, h: 150, text: item,
-      }));
+      let actionY = top + summaryHeight + 40;
+      for (let index = 0; index < result.action_items.length; index += 3) {
+        const row = result.action_items.slice(index, index + 3);
+        const height = Math.max(150, ...row.map((item) => textHeight(item, 16)));
+        row.forEach((item, column) => addCreated(crypto.randomUUID(), {
+          type: 'sticky', x: right + column * 280, y: actionY, w: 260, h: height, text: item,
+        }));
+        actionY += height + 40;
+      }
     });
     const complete: AiJob = {
       ...job, state: 'complete', result, changes, updated_at: Date.now(),
@@ -1323,7 +1377,7 @@ export class Board extends DurableObject<Env> {
     const objects = candidate.getMap<Y.Map<unknown>>('objects');
     const skipped: string[] = [];
     candidate.transact(() => {
-      for (const change of changes) {
+      for (const change of [...changes].reverse()) {
         const object = objects.get(change.id);
         if (!object || object.get('deleted') === true) {
           skipped.push(`${change.id}: object was deleted or is unavailable`);
@@ -1545,7 +1599,10 @@ export class Board extends DurableObject<Env> {
     const restore: Restore = {
       id: crypto.randomUUID(), version_id: id, actor_id: actor, actor_role: role, created_at: Date.now(),
     };
-    return (await this.commit(candidate, { [`restore:${restore.id}`]: restore })) ?? Response.json({ id: restore.id });
+    const failure = await this.commit(candidate, { [`restore:${restore.id}`]: restore });
+    if (failure) return failure;
+    this.broadcast(JSON.stringify({ type: 'history-changed' }));
+    return Response.json({ id: restore.id });
   }
 
   private async setObjectDeleted(
@@ -1553,6 +1610,13 @@ export class Board extends DurableObject<Env> {
   ): Promise<Response> {
     const role = await this.ctx.storage.get<Role>(actor);
     if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
+    const receiptKey = `lifecycle:${actor}:${operationId}:${deleted ? 'delete' : 'restore'}`;
+    const receipt = { id, expected: JSON.stringify(expected ?? null) };
+    const previous = await this.ctx.storage.get<typeof receipt>(receiptKey);
+    if (previous) {
+      return previous.id === receipt.id && previous.expected === receipt.expected
+        ? Response.json({ id }) : new Response('Operation ID already used', { status: 409 });
+    }
     const stored = this.doc.getMap<Y.Map<unknown>>('objects').get(id);
     const origin = `manual:${actor}:${operationId}`;
     if (!stored) return new Response('Object not found', { status: 404 });
@@ -1624,7 +1688,7 @@ export class Board extends DurableObject<Env> {
       candidate.destroy();
       return new Response('Object references changed after deletion', { status: 409 });
     }
-    return (await this.commit(candidate, {})) ?? Response.json({ id });
+    return (await this.commit(candidate, { [receiptKey]: receipt })) ?? Response.json({ id });
   }
 
   private async mutate(
