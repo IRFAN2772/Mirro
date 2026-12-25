@@ -1,4 +1,7 @@
 import { expect, type Page, test } from '@playwright/test';
+import * as Y from 'yjs';
+
+test.use({ launchOptions: { args: ['--use-fake-device-for-media-stream'] } });
 
 type EvalSession = {
   board_id: string;
@@ -33,6 +36,67 @@ async function openBoard(page: Page, session: EvalSession, token = session.owner
   await openAiControls(page);
 }
 
+test.describe('voice recording', () => {
+  test.use({ permissions: ['microphone'] });
+
+  test('records locally and creates a sticky only after the transcript is edited and confirmed', async ({ page }) => {
+    const board = 'a'.repeat(64);
+    const userId = 'user:00000000-0000-4000-8000-000000000001';
+    await page.addInitScript(({ board, userId }) => sessionStorage.setItem('mirro:active-board',
+      JSON.stringify({ board, userId, role: 'owner' })), { board, userId });
+    await page.routeWebSocket(`**/api/boards/${board}/sync`, (socket) => {
+      const doc = new Y.Doc();
+      socket.send(Buffer.from(Y.encodeStateAsUpdate(doc)));
+      doc.destroy();
+    });
+    const uploads: Buffer[] = [];
+    await page.route(`**/api/boards/${board}/voice`, async (route) => {
+      const body = route.request().postDataBuffer();
+      if (body) uploads.push(body);
+      if (uploads.length === 1) return route.fulfill({ status: 429, body: 'Daily allowance used up. Try again after 00:00 UTC.' });
+      await route.fulfill({ json: { text: 'Draft transcript' } });
+    });
+    const created: Array<{ type: string; text: string }> = [];
+    await page.route(`**/api/boards/${board}/objects`, async (route) => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      const input = route.request().postDataJSON();
+      created.push(input);
+      await route.fulfill({ json: { id: input.id } });
+    });
+    await page.goto('/');
+    await openAiControls(page);
+    await page.getByRole('button', { name: 'Start recording' }).click();
+    await expect(page.getByText('Recording…', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Stop recording' }).click();
+    await expect(page.getByRole('button', { name: 'Transcribe', exact: true })).toBeVisible();
+    expect(uploads).toHaveLength(0);
+    await page.getByRole('button', { name: 'Transcribe', exact: true }).click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Try again after 00:00 UTC' })).toBeVisible();
+    expect(uploads).toHaveLength(1);
+    expect(created).toHaveLength(0);
+    await page.getByRole('button', { name: 'Transcribe', exact: true }).click();
+    const transcript = page.getByRole('textbox', { name: 'Transcript' });
+    await expect(transcript).toHaveValue('Draft transcript');
+    expect(uploads).toHaveLength(2);
+    expect(uploads[0].subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(uploads[0].byteLength).toBeGreaterThan(44);
+    expect(created).toHaveLength(0);
+    await transcript.fill('');
+    await expect(transcript).toBeVisible();
+    await transcript.fill('Edited voice note');
+    await page.getByRole('button', { name: 'Add sticky note' }).click();
+    await expect.poll(() => created).toEqual([expect.objectContaining({ type: 'sticky', text: 'Edited voice note' })]);
+  });
+});
+
+test('hides evaluation access when the Worker disables it', async ({ page }) => {
+  await page.route('**/api/eval/status', (route) => route.fulfill({ status: 404 }));
+  const status = page.waitForResponse('**/api/eval/status');
+  await page.goto('/');
+  await status;
+  await expect(page.getByText('Evaluation access', { exact: true })).toHaveCount(0);
+});
+
 test('AI content is sent only after explicit consent', async ({ page, request }) => {
   const response = await request.post('/api/eval/session');
   expect(response.ok()).toBe(true);
@@ -54,6 +118,7 @@ test('AI content is sent only after explicit consent', async ({ page, request })
   });
 
   await openBoard(page, session);
+  await expect(page.getByRole('region', { name: 'Voice to sticky note' })).toHaveCount(0);
   await page.getByRole('checkbox', { name: 'Consent note', exact: true }).check();
   expect(submissions).toHaveLength(0);
   await expect(page.getByRole('button', { name: 'Run cluster' })).toBeDisabled();

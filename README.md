@@ -38,9 +38,9 @@ npm run dev:e2e
 
 Open `http://127.0.0.1:8787`. Create an evaluation session with
 `POST /api/eval/session`, then enter its `board_id` and one of its tokens in
-the preview. Keep tokens private. Evaluation endpoints and credentials are
-enabled only by the local command above; they are disabled in the default
-configuration.
+the preview. Keep tokens private. The preview and endpoints are enabled by the
+local command above and in the separate evaluation environment; they are hidden
+and disabled in the default configuration.
 
 When evaluation is enabled, session creation is provisionally limited to 60
 requests per minute per visitor IP and Cloudflare location. Cloudflare's limit
@@ -111,6 +111,20 @@ durable and does not reset on redeployment. Adjust it before reaching the cap
 if the expected number of evaluation sessions requires it. This deployment is
 still public and its rate and total-session limits do not prevent all abuse.
 AI and queue usage may incur charges.
+
+### Voice to sticky note
+
+On a signed-in board, owners and editors can open **AI facilitator**, record
+up to 30 seconds, and choose **Transcribe** to send the clip to Cloudflare
+Workers AI (`@cf/openai/whisper-large-v3-turbo`). Review or edit the transcript
+before choosing **Add sticky note**. It syncs and can be undone like any other
+sticky note. Audio is not stored by Mirro, and evaluation-token sessions cannot
+transcribe.
+
+Voice is limited to five requests per minute per user per Cloudflare location.
+It uses the same account-wide Workers AI allowance as the facilitator, with no
+other provider or paid fallback. On Workers Free, exhausted inference requests
+fail until midnight UTC (5:30 a.m. IST); manual board editing stays available.
 
 ## GitHub sign-in and identity storage
 

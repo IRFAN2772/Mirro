@@ -2,6 +2,8 @@ import { env, exports } from 'cloudflare:workers';
 import { applyD1Migrations, runInDurableObject } from 'cloudflare:test';
 import { beforeAll, expect, it } from 'vitest';
 import migration from '../migrations/0001_identity.sql?raw';
+import worker from '../src/worker';
+import { encodeVoiceWav, maxVoiceBytes } from '../src/shared/voice';
 
 beforeAll(async () => {
   await applyD1Migrations(env.DB, [{
@@ -76,6 +78,70 @@ async function failNextAuthorityCheck(boardId: string) {
     });
   });
 }
+
+it('transcribes bounded signed-in editor audio without writing to the board', async () => {
+  const owner = await signedIn('voice-owner');
+  const viewer = await signedIn('voice-viewer');
+  const space = await workspace(owner.cookie);
+  const current = await board(owner.cookie, space.id);
+  const invitation = await invite(owner.cookie, current.id, 'viewer');
+  const redeemed = await exports.default.fetch(`http://mirro.test/api/invitations/${invitation.token}`, {
+    method: 'POST', headers: { cookie: viewer.cookie, origin: 'http://mirro.test' },
+  });
+
+  expect(redeemed.ok).toBe(true);
+  const recording = encodeVoiceWav([new Float32Array([0.3, -0.3])]);
+  let allowed = true;
+  let quota = false;
+  const calls: Array<{ model: string; audio: unknown }> = [];
+  const bindings = {
+    ...env,
+    VOICE_RATE_LIMITER: { limit: async () => ({ success: allowed }) },
+    AI: { run: async (model: string, inputs: Record<string, unknown>) => {
+      calls.push({ model, audio: inputs.audio });
+      if (quota) throw new Error('3036: Daily allowance exhausted');
+      return { text: ' Architecture note ' };
+    } },
+  };
+  const voice = (headers: Record<string, string>, body = recording, boardId = current.id) => worker.fetch(
+    new Request(`http://mirro.test/api/boards/${boardId}/voice`, {
+      method: 'POST', headers: { origin: 'http://mirro.test', 'content-type': 'audio/wav', ...headers }, body,
+    }), bindings,
+  );
+  const evaluation = await (await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' }))
+    .json<{ board_id: string; owner_token: string }>();
+  expect((await voice({ authorization: `Bearer ${evaluation.owner_token}` }, recording, evaluation.board_id)).status).toBe(403);
+  expect((await voice({ cookie: viewer.cookie })).status).toBe(403);
+  expect((await voice({ cookie: owner.cookie, origin: 'http://other.test' })).status).toBe(403);
+  expect((await voice({ cookie: owner.cookie }, new ArrayBuffer(maxVoiceBytes + 1))).status).toBe(413);
+  expect((await voice({ cookie: owner.cookie }, new ArrayBuffer(48))).status).toBe(400);
+  allowed = false;
+  expect((await voice({ cookie: owner.cookie })).status).toBe(429);
+  expect(calls).toHaveLength(0);
+  allowed = true;
+  const success = await voice({ cookie: owner.cookie });
+  expect(success.status).toBe(200);
+  expect(await success.json()).toEqual({ text: 'Architecture note' });
+  expect(calls[0]).toEqual({
+    model: '@cf/openai/whisper-large-v3-turbo',
+    audio: 'UklGRigAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQQAAABmJprZ',
+  });
+  quota = true;
+  const exhausted = await voice({ cookie: owner.cookie });
+  expect(exhausted.status).toBe(429);
+  expect(await exhausted.text()).toContain('Try again after 00:00 UTC');
+  const objects = await exports.default.fetch(`http://mirro.test/api/boards/${current.id}/objects`, {
+    headers: { cookie: owner.cookie },
+  });
+  expect(await objects.json()).toEqual({ objects: [] });
+  expect(calls).toHaveLength(2);
+});
+
+it('advertises evaluation access only when the server enables it', async () => {
+  const status = () => new Request('http://mirro.test/api/eval/status');
+  expect((await worker.fetch(status(), env)).status).toBe(204);
+  expect((await worker.fetch(status(), { ...env, EVAL_ENABLED: 'false' })).status).toBe(404);
+});
 
 it('requires explicit OAuth configuration and does not expose credentials', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/auth/github');

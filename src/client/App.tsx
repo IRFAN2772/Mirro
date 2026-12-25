@@ -15,6 +15,7 @@ import {
 import AiPanel from './AiPanel';
 import { IdentityPanel } from './IdentityPanel';
 import { SharePanel } from './SharePanel';
+import { VoiceSticky } from './VoiceSticky';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingGeometry, type PendingObject } from './pending';
 import type { Role } from '../shared/identity';
@@ -408,6 +409,7 @@ function BoardShape({
 export function App() {
   const [board, setBoard] = useState('');
   const [token, setToken] = useState('');
+  const [evaluationAvailable, setEvaluationAvailable] = useState(false);
   const [session, setSession] = useState<Session | null>(null);
   const [objects, setObjects] = useState<BoardObject[]>([]);
   const [pendingGeometry, setPendingGeometry] = useState<ObjectChange | null>(null);
@@ -465,6 +467,17 @@ export function App() {
   const textDirty = useRef(false);
   const textBase = useRef('');
   const textDraftRevision = useRef(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetch('/api/eval/status', { signal: controller.signal }).then((response) => {
+      if (response.status === 204) setEvaluationAvailable(true);
+      else if (response.status !== 404) throw new Error(`HTTP ${response.status}`);
+    }).catch((cause) => {
+      if (!controller.signal.aborted) console.error('Unable to check evaluation access', cause);
+    });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     const selected = applyPendingObjects(objects, pending).find((object) => object.id === selectedId);
@@ -1908,7 +1921,25 @@ export function App() {
               userId={session.userId}
               objects={objects}
               canEdit={!!canEditObjects}
-            /></div>
+            />
+              {canEditObjects && !evaluation && <VoiceSticky
+                key={`voice:${session.board}:${session.userId}`}
+                board={session.board} userId={session.userId} active={drawer === 'ai'} connected={status === 'Connected'}
+                onAdd={(text) => {
+                  if (!localReady) {
+                    setError('Unable to save the transcript locally. Your draft has not been discarded.');
+                    return false;
+                  }
+                  const id = createObject({
+                    type: 'sticky', text, w: 200, h: 120,
+                    x: (width / 2 - viewport.x) / viewport.scale - 100,
+                    y: (height / 2 - viewport.y) / viewport.scale - 60,
+                  });
+                  if (id) setSelectedId(id);
+                  return id !== null;
+                }}
+              />}
+            </div>
             {(drawer === 'history' || showAll) && <section aria-label="Version history">
               <h2>Version history</h2>
               <p>Restoring changes the board for everyone. Offline edits may appear after reconnect.</p>
@@ -2006,7 +2037,7 @@ export function App() {
               </>}
               <button type="button" onClick={() => setDialog('help')}><CircleHelp size={16} /> Help &amp; shortcuts</button>
             </>} />
-          {!session && <details>
+          {!session && evaluationAvailable && <details>
             <summary>Evaluation access</summary>
             <form onSubmit={openBoard} className="form">
               <h2>Open evaluation board</h2>

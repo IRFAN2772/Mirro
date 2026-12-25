@@ -14,6 +14,7 @@ import {
   type AiCreateInput, type AiOperation, type AiResult, type ClusterResult, type SummaryResult,
 } from './ai';
 import { handleIdentityRequest, sessionUser } from './identity';
+import { isVoiceWav, maxVoiceBytes } from '../shared/voice';
 
 export type Env = {
   BOARDS: DurableObjectNamespace<Board>;
@@ -21,6 +22,7 @@ export type Env = {
   AI_QUEUE?: Pick<Queue<AiQueueMessage>, 'send'>;
   AI?: { run(model: string, inputs: Record<string, unknown>): Promise<unknown> };
   AI_MODEL?: string;
+  VOICE_RATE_LIMITER?: RateLimit;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
   OAUTH_REDIRECT_URI?: string;
@@ -44,6 +46,18 @@ type Invitation = {
 };
 type AiState = 'queued' | 'running' | 'applying' | 'complete' | 'failed';
 type AiFailure = { code: string; message: string };
+function workersAiFailure(error: unknown): AiFailure {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  if (code === 3036 || code === '3036' ||
+    (error instanceof Error && /^(?:AiError:\s*)?3036\b/i.test(error.message))) {
+    return {
+      code: 'provider_quota',
+      message: 'The daily Workers AI allowance is used up. Try again after 00:00 UTC (5:30 a.m. IST).',
+    };
+  }
+  console.error('Workers AI request failed', typeof code === 'number' ? code : undefined);
+  return { code: 'provider_error', message: 'Workers AI request failed.' };
+}
 type AiJob = {
   id: string;
   operation: AiOperation;
@@ -351,34 +365,34 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
     return;
   }
   let modelCalls = 0;
-  const run = async (prompts: string[]): Promise<unknown[] | null> => {
-    if (modelCalls + prompts.length > maxSummaryModelCalls) return null;
+  const run = async (prompts: string[]): Promise<{ outputs: unknown[] } | { failure: AiFailure }> => {
+    if (modelCalls + prompts.length > maxSummaryModelCalls) return {
+      failure: { code: 'summary_work_limit', message: `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit` },
+    };
     modelCalls += prompts.length;
     try {
-      return await Promise.all(prompts.map((prompt) =>
+      const outputs = await Promise.all(prompts.map((prompt) =>
         env.AI!.run(env.AI_MODEL!, {
           messages: [{ role: 'user', content: prompt }],
           response_format: { type: 'json_object' },
           max_tokens: 4096,
         }),
       ));
+      return { outputs };
     } catch (error) {
-      console.error('Workers AI provider request failed', error);
-      return null;
+      return { failure: workersAiFailure(error) };
     }
   };
-  const outputs = await run(preparation.prompts);
-  if (!outputs) {
+  const initial = await run(preparation.prompts);
+  if ('failure' in initial) {
     const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
-      code: 'provider_error',
-      message: preparation.operation === 'summary' && modelCalls >= maxSummaryModelCalls
-        ? `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit`
-        : 'Workers AI request failed',
+      ...initial.failure,
       processing_token: preparation.processing_token,
     });
     if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
     return;
   }
+  const { outputs } = initial;
   let output = outputs[0];
   if (preparation.operation === 'summary') {
     if (outputs.length === 1) {
@@ -392,18 +406,16 @@ export async function processAiQueueMessage(env: Env, message: AiQueueMessage): 
         if (mergePrompts.length >= summaries.length) {
           throw new Error('AI summary reduction did not make progress');
         }
-        const reduced = await run(mergePrompts);
-        if (!reduced) {
+        const next = await run(mergePrompts);
+        if ('failure' in next) {
           const failed = await internalAi(env, message.board_id, 'fail', message.job_id, {
-            code: 'provider_error',
-            message: modelCalls >= maxSummaryModelCalls
-              ? `Summary exceeded the bounded ${maxSummaryModelCalls}-call work limit`
-              : 'Workers AI request failed',
+            ...next.failure,
             processing_token: preparation.processing_token,
           });
           if (!failed.ok) throw new Error(`Unable to persist AI provider failure: ${failed.status}`);
           return;
         }
+        const reduced = next.outputs;
         if (reduced.length === 1) {
           output = parseAiResult('summary', reduced[0]);
           summaries = [];
@@ -1991,11 +2003,61 @@ export class Board extends DurableObject<Env> {
   }
 }
 
+async function transcribeVoice(request: Request, env: Env, userId: string): Promise<Response> {
+  const reply = (message: string, status: number) =>
+    new Response(message, { status, headers: { 'cache-control': 'no-store' } });
+  if (!env.AI || !env.VOICE_RATE_LIMITER) return reply('Voice transcription is not configured.', 503);
+  if (!request.body || request.headers.get('content-type') !== 'audio/wav') {
+    return reply('A WAV recording is required.', 415);
+  }
+  if (Number(request.headers.get('content-length')) > maxVoiceBytes) return reply('Record up to 30 seconds.', 413);
+  const { success } = await env.VOICE_RATE_LIMITER.limit({ key: userId }).catch(() => {
+    console.error('Voice transcription rate limiter unavailable');
+    return { success: null };
+  });
+  if (success === null) return reply('Voice transcription is temporarily unavailable.', 503);
+  if (!success) return reply('Too many recordings. Try again in a minute.', 429);
+  const bytes = new Uint8Array(maxVoiceBytes);
+  const reader = request.body.getReader();
+  let length = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    if (length + chunk.value.length > bytes.length) {
+      void reader.cancel().catch(() => console.error('Unable to cancel oversized voice upload'));
+      return reply('Record up to 30 seconds.', 413);
+    }
+    bytes.set(chunk.value, length);
+    length += chunk.value.length;
+  }
+  const audio = bytes.subarray(0, length);
+  if (!isVoiceWav(audio)) return reply('Invalid voice recording.', 400);
+  try {
+    const result = await env.AI.run('@cf/openai/whisper-large-v3-turbo', {
+      audio: audio.toBase64(), task: 'transcribe', vad_filter: true,
+    });
+    if (!result || typeof result !== 'object' || !('text' in result) || typeof result.text !== 'string' ||
+      new TextEncoder().encode(result.text).length > maxContentRequestBytes) {
+      console.error('Workers AI returned an invalid transcription');
+      return reply('Workers AI returned an invalid transcript.', 502);
+    }
+    const text = result.text.trim();
+    if (!text) return reply('No speech was detected. Try a new recording or type your note.', 422);
+    return Response.json({ text }, { headers: { 'cache-control': 'no-store' } });
+  } catch (error) {
+    const failure = workersAiFailure(error);
+    return reply(failure.message, failure.code === 'provider_quota' ? 429 : 502);
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const identityResponse = await handleIdentityRequest(request, env, url);
     if (identityResponse) return identityResponse;
+    if (url.pathname === '/api/eval/status' && request.method === 'GET') {
+      return new Response(null, { status: env.EVAL_ENABLED === 'true' ? 204 : 404, headers: { 'cache-control': 'no-store' } });
+    }
     if (url.pathname === '/api/eval/session' && request.method === 'POST') {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
       let success: boolean;
@@ -2138,7 +2200,7 @@ export default {
         headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
       });
     }
-    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|auth|comments|members(?:\/[a-f0-9-]{36})?|mention-members|invitations(?:\/[a-f0-9-]{36})?|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/(?:comments|restore))?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
+    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(voice|sync|auth|comments|members(?:\/[a-f0-9-]{36})?|mention-members|invitations(?:\/[a-f0-9-]{36})?|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/(?:comments|restore))?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
     if (match) {
       const id = boardId(env.BOARDS, match[1]);
       if (!id) return new Response('Not found', { status: 404 });
@@ -2167,6 +2229,19 @@ export default {
       }
       if (forwarded.headers.has('authorization') && env.EVAL_ENABLED !== 'true') {
         return new Response('Not found', { status: 404 });
+      }
+      if (match[2] === 'voice') {
+        if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } });
+        const userId = forwarded.headers.get('x-mirro-user-id');
+        if (!userId) return new Response('Voice transcription requires a signed-in editor.', { status: 403 });
+        const headers = new Headers({ 'x-mirro-user-id': userId });
+        const expected = forwarded.headers.get('x-mirro-identity');
+        if (expected !== null) headers.set('x-mirro-identity', expected);
+        const access = await env.BOARDS.get(id).fetch('https://board.internal/auth', { headers });
+        if (!access.ok) return access;
+        const { role } = await access.json<{ role: Role }>();
+        if (role !== 'owner' && role !== 'editor') return new Response('Voice transcription requires editing access.', { status: 403 });
+        return transcribeVoice(request, env, userId);
       }
       const response = await env.BOARDS.get(id).fetch(forwarded);
       if (response.status === 101) return response;

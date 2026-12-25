@@ -26,6 +26,11 @@
       "name": "EVAL_SESSION_RATE_LIMITER",
       "namespace_id": "1673379631",
       "simple": { "limit": 60, "period": 60 }
+    },
+    {
+      "name": "VOICE_RATE_LIMITER",
+      "namespace_id": "1673379633",
+      "simple": { "limit": 5, "period": 60 }
     }
   ],
   "durable_objects": {
@@ -56,6 +61,11 @@
           "name": "EVAL_SESSION_RATE_LIMITER",
           "namespace_id": "1673379632",
           "simple": { "limit": 60, "period": 60 }
+        },
+        {
+          "name": "VOICE_RATE_LIMITER",
+          "namespace_id": "1673379634",
+          "simple": { "limit": 5, "period": 60 }
         }
       ],
       "durable_objects": {

@@ -105,6 +105,23 @@ async function startAi(session: Session, body: unknown, aiEnv: Env) {
   return response.json<{ id: string }>();
 }
 
+it('reports Workers AI daily quota exhaustion without making board changes', async () => {
+  const current = await session();
+  const { aiEnv, messages, calls } = aiEnvironment(() => {
+    throw new Error('3036: Daily allowance exhausted');
+  });
+  const job = await startAi(current, { operation: 'diagram', prompt: 'An API', consent: true }, aiEnv);
+  await processAiQueueMessage(aiEnv, messages[0]);
+  const status = await worker.fetch(new Request(`http://mirro.test/api/boards/${current.board_id}/ai/${job.id}`, {
+    headers: auth(current.editor_token),
+  }), aiEnv);
+  expect(await status.json()).toMatchObject({
+    state: 'failed', failure: { code: 'provider_quota', message: expect.stringContaining('00:00 UTC') },
+  });
+  expect(await listObjects(current)).toEqual({ objects: [] });
+  expect(calls).toHaveLength(1);
+});
+
 async function undoAi(session: Session, id: string, aiEnv: Env) {
   const response = await worker.fetch(
     new Request(`http://mirro.test/api/boards/${session.board_id}/ai/${id}/undo`, {
