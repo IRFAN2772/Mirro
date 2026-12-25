@@ -1,269 +1,168 @@
 # Mirro
 
-Mirro is an early prototype of a collaborative whiteboard. The current stage
-provides GitHub OAuth sessions, workspaces, private boards, server-authoritative
-board roles, revocable role-specific invitations, an evaluation preview,
-object APIs, pan and zoom, online object selection, text editing, movement and
-resizing, connector attachments, frame membership, per-user undo and redo,
-cursors, and live updates from a per-board Yjs document. Object creation,
-deletion, geometry and text edits can be saved locally while offline and
-replayed after reconnect.
-The Architecture Board toolbar adds shapes, service cards and database cards.
-Use **Connect** to attach a directional arrow to two shapes. An empty board
-can be populated with an editable **API example**. Double-click an object or
-arrow to edit its label. Select an
-object and press Delete (or use the Delete button) to remove it; attached
-arrows remain on the board with detached endpoints. Undo and redo cover
-creations, deletions, geometry, and text edits made during the current session.
-Undo and redo for creation, deletion, geometry and text are also available
-offline during the current session. Undoing other object properties requires
-a connection. The undo stack does not survive a page reload.
-The Comments drawer shows all object comments on the board. Select an object
-to highlight its comments and enable the composer. A marker on each commented
-object opens its comments. Member mentions and in-app notifications are supported.
-Preview cursors and comments show evaluation roles rather than user names.
-Text edits based on the same earlier value merge when disjoint; overlapping
-edits are rejected with a visible conflict message so a collaborator's text is
-not silently overwritten.
+**Design the system together. Keep the decisions on the board.**
 
-## Run locally
+Mirro is an architecture-first collaborative whiteboard. Map a request from
+browser to API, cache, and database. Attach directional arrows, group components
+by boundary, and bring reviewers into the same live board. Use object comments
+to discuss a decision where it matters, then turn the session into action items
+without leaving the canvas.
 
-Use Node.js and Chrome, then run:
+[Open Mirro](https://mirro.irfan2772uddin.workers.dev/) ·
+[Local setup](#local-setup) · [Test logins](#test-logins) ·
+[Features and how to test them](#features-and-how-to-test-them) · [Architecture](./ARCHITECTURE.md) ·
+[Deploy to Cloudflare](./ARCHITECTURE.md#deployment)
+
+<img width="1144" height="459" alt="Mirro architecture board and canvas tools" src="https://github.com/user-attachments/assets/0ca730e1-47bd-4ea4-9a61-3dd056ac04a6" />
+
+## Try a design review
+
+1. Sign in with GitHub, create a workspace and a board, then choose **API example**
+   on the empty canvas. You'll get editable Browser, API, and Database cards with
+   attached arrows.
+2. Add a service or database card. Choose **Connect** and select two objects
+   to attach a directional arrow. Double-click a card or arrow to edit its label.
+3. Use **Share** to invite an editor, commenter, or viewer to this board.
+   Select a component to comment on it and mention a teammate. Open **Workspace
+   members** to see the current board roster and roles.
+4. Save a named version before a design change. Open **AI facilitator** to
+   organize notes, draft an editable diagram, summarize the board, or dictate a
+   sticky note. Review the output before relying on it.
+
+## Local setup
+
+Install **Node.js 24**, npm, Git, and Chrome. From a terminal:
 
 ```sh
+git clone https://github.com/IRFAN2772/Mirro.git
+cd Mirro
 npm ci
 npm run db:migrate:local
-npm run dev:e2e
+npm run dev:e2e -- --local
 ```
 
-Open `http://127.0.0.1:8787`. Create an evaluation session with
-`POST /api/eval/session`, then enter its `board_id` and one of its tokens in
-the preview. Keep tokens private. The preview and endpoints are enabled by the
-local command above and in the separate evaluation environment; they are hidden
-and disabled in the default configuration.
+Open **http://127.0.0.1:8787**. This starts the built browser app and the local
+Worker with evaluation access enabled. No GitHub credentials, Cloudflare
+account, or remote database are needed to test the canvas, permissions, and
+collaboration using the [local evaluator flow](#test-logins). The AI binding is
+not available in this `--local` run.
 
-When evaluation is enabled, session creation is provisionally limited to 60
-requests per minute per visitor IP and Cloudflare location. Cloudflare's limit
-is approximate, and visitors sharing an IP share the allowance. Requests without
-an IP share a fallback allowance. Throttled requests receive HTTP 429; a rate
-limiter failure returns HTTP 503 rather than creating a session. This does not
-protect against distributed abuse or bound other board operations. Keep
-evaluation disabled on public deployments until further safeguards and the
-deployment itself have been verified.
+### Configure GitHub sign-in locally
 
-The separate evaluation environment is configured with `EVAL_SESSION_LIMIT='50'`. A
-persistent global counter reserves a slot before board creation; once full,
-new evaluator sessions receive HTTP 507. Quota service unavailability or
-invalid configuration returns HTTP 503 instead of creating a session. Boards
-that already existed when the cap was introduced are not counted, and old
-boards remain usable after the cap is reached. Failed or uncertain
-reservations may still consume slots. Boards are not automatically deleted.
-An operator can raise the limit by changing the Cloudflare configuration and
-deploying. This cap limits only evaluator sessions created after the counter
-was introduced; it is not a bound on total account storage or restore records.
+1. Create a [GitHub OAuth App](https://github.com/settings/developers). Use
+   `http://127.0.0.1:8787` as the homepage and
+   `http://127.0.0.1:8787/api/auth/github/callback` as its authorization callback.
+2. Copy [`.env.example`](./.env.example) to `.env` (`cp .env.example .env` in
+   Bash, `Copy-Item .env.example .env` in PowerShell). Fill
+   `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` in your private `.env`.
+   Keep `OAUTH_REDIRECT_URI` equal to the callback registered in GitHub.
+3. Restart the local Worker and choose **Sign in with GitHub** at the same
+   origin. Use `127.0.0.1` consistently, not `localhost`.
 
-Object create, object update and version-save request bodies are limited to
-256 KiB of UTF-8 data. Larger requests receive HTTP 413. The preview keeps
-oversized new object text and version names in their inputs. Size-rejected
-pending object changes remain on the device while later independent changes
-can sync. A rejected pending change is retried when the board is reopened.
-Rejected changes can be discarded from the local pending-change prompt, but
-cannot otherwise be edited there yet.
+If upgrading an existing checkout, rename your private `.dev.vars` to `.env`
+if `.env` does not already exist. If both files exist, reconcile them locally
+and move `.dev.vars` out of the project: Wrangler prefers `.dev.vars` and
+otherwise skips `.env`. Never commit either secret file. Deployed Workers use
+Cloudflare environment variables and secrets, not your local `.env`.
 
-The encoded Yjs board state is limited to 7 MiB, including retained CRDT
-metadata and tombstones. An edit or restore that would exceed this limit
-receives HTTP 507 and is not applied. The preview keeps rejected changes on
-the device, allows other changes to sync, and retries them when the board is
-reopened. Named versions are stored separately; each board may save up to 10.
-When the limit is reached, new saves receive HTTP 507 until a version is
-deleted. Existing versions are never automatically deleted, including boards
-that already have more than 10. This does not bound the number of boards,
-restore records, or total account storage. Saving, deleting, or restoring a
-version refreshes history for connected board members; reconnecting also
-reloads it.
+## Test logins
 
-Run `npm run typecheck`, `npm test`, and `npm run test:e2e` to check the code.
-The browser tests use the locally installed Chrome. To run the optional
-2,000-object benchmark in PowerShell, use
-`$env:MIRRO_PERF='1'; npm run test:e2e -- performance.spec.ts`.
+**Normal users:** Sign in with your own GitHub account at the app URL. Invitations
+grant access to a board, not to all boards in its workspace.
 
-## Separate evaluation deployment
-
-The `evaluation` Wrangler environment runs a separate Worker with its own
-Durable Objects, D1 database and AI queue. It enables the evaluator endpoints;
-the default Worker keeps them disabled. Before deployment:
-
-1. Create a separate database with `npx wrangler d1 create mirro-evaluation`.
-   Add its returned `database_id` to the `evaluation` database binding in
-   `wrangler.jsonc`; never use the production database ID.
-2. Check `npx wrangler queues list` and create `mirro-ai-evaluation` with
-   `npx wrangler queues create mirro-ai-evaluation` if it does not exist.
-3. Apply migrations with `npx wrangler d1 migrations apply mirro-evaluation --remote --env evaluation`.
-4. Run `npm run build`, then deploy with
-   `npx wrangler deploy --env evaluation --assets ./dist`.
-5. Test `POST /api/eval/session` and the authenticated board object APIs at
-   the evaluation Worker's URL. Do not share generated tokens publicly.
-
-Evaluation endpoints do not require GitHub sign-in. To test normal account
-flows in this separate environment, configure its own OAuth app callback and
-environment-specific credentials; never commit secrets. The session cap is
-durable and does not reset on redeployment. Adjust it before reaching the cap
-if the expected number of evaluation sessions requires it. This deployment is
-still public and its rate and total-session limits do not prevent all abuse.
-AI and queue usage may incur charges.
-
-### Voice to sticky note
-
-On a signed-in board, owners and editors can open **AI facilitator**, record
-up to 30 seconds, and choose **Transcribe** to send the clip to Cloudflare
-Workers AI (`@cf/openai/whisper-large-v3-turbo`). Review or edit the transcript
-before choosing **Add sticky note**. It syncs and can be undone like any other
-sticky note. Audio is not stored by Mirro, and evaluation-token sessions cannot
-transcribe.
-
-Voice is limited to five requests per minute per user per Cloudflare location.
-It uses the same account-wide Workers AI allowance as the facilitator, with no
-other provider or paid fallback. On Workers Free, exhausted inference requests
-fail until midnight UTC (5:30 a.m. IST); manual board editing stays available.
-
-## GitHub sign-in and identity storage
-
-Normal accounts use GitHub OAuth and an HttpOnly, SameSite cookie containing an
-opaque session token. Tokens are stored only as SHA-256 hashes in D1. GitHub
-credentials are read server-side and are never sent to the browser.
-
-Create a GitHub OAuth app with its callback set to
-`<origin>/api/auth/github/callback`, create a D1 database, and replace the
-placeholder `database_id` in `wrangler.jsonc` with that database's ID. Run
-`npm run db:migrate:local` for local development or
-`npm run db:migrate:remote` for the explicitly selected remote database. For
-local OAuth, copy `.dev.vars.example` to `.dev.vars` and set
-`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `OAUTH_REDIRECT_URI`; the latter
-must exactly match the GitHub OAuth app callback. For deployment, configure the
-same names in the Worker environment and use the platform's secret mechanism
-for the client secret. No credentials are included in this repository. If any
-are absent, sign-in returns HTTP 503. GitHub sign-in has been verified on the
-existing deployment.
-
-Board roles are stored and changed in the board Durable Object. D1 stores
-account, workspace, board-discovery, and limited membership records only; D1
-is not used as the permission authority. Owners can grant, change, or remove
-member roles. A board cannot lose its final owner. Invitation links grant only
-editor, commenter, or viewer access, expire, require sign-in, and can be
-revoked without removing members who already redeemed them. An invitation with
-a lower role never downgrades an existing member. Revoking a member closes
-their active board sockets and subsequent board requests are re-authorized.
-After sign-in, an invitation opens its shared board automatically when no board
-is already open. Otherwise, use **Accept invitation** to switch boards.
-Workspace and board lists refresh every five seconds while the page is visible,
-and on focus or reconnection; board content uses the board WebSocket.
-
-## Current limitations
-
-This is not yet a production application. Multi-selection, automatic history checkpoints,
-comment deletion or editing, and exports are not implemented. The preview can
-move, resize, edit the text of and delete existing objects offline. These changes are
-stored per board and identity, replayed as idempotent partial updates after
-reconnect, and do not overwrite unrelated remote fields. Overlapping text edits
-and deletions of remotely changed objects are rejected and remain on the
-device for recovery. Lifecycle retry receipts are retained in board storage.
-These claims are
-covered by local Worker and browser tests, not a production deployment test.
-Browser edits use the object API; WebSockets deliver server document updates
-and ephemeral cursor presence. Object comments are stored in the board's
-Durable Object, bounded to 500 comments per board and 4 KiB per comment.
-Authenticated owners, editors, and commenters can add comments; viewers can
-read them but cannot write. Authors can mention another current board member
-using the member buttons; each distinct non-self mention creates one durable,
-in-app notification. Recipients can view unread notifications, open the linked
-object thread, and mark notifications read. Notification storage is bounded to
-2,000 records per board. The server rechecks the token's current board role for
-every request.
-
-The approved architecture names D1 for comment and notification state, but no
-D1 binding is available in this repository. This local vertical slice therefore
-stores comments, mentions, and notifications in the same board Durable Object
-that authorizes the request. It exposes only hashed board identity keys and
-roles as authenticated mention targets; raw bearer tokens are never exposed.
-Moving records to D1 requires an audited cross-store write and recovery design.
-
-The experimental AI facilitator can request clustering, diagrams and summaries
-through asynchronous jobs, and authorized editors can selectively undo results
-using a job ID. Before sending content, the preview asks for consent to use
-Cloudflare Workers AI. A request and its retry key are saved locally for
-recovery; clearing browser storage removes them. Another editor can load a
-shared job ID to undo its changes. Diagram requests generate editable,
-connected shapes; summaries and action items are added beside existing content
-and can also be read in the AI panel. Use the board's fit control to locate
-content outside the current view. Generated diagrams and summaries can be
-inaccurate and should be reviewed. The Worker configuration uses Workers AI
-and the `mirro-ai` queue. Before deploying it, check whether that queue already
-exists with `npx wrangler queues list`, and create it if needed:
+**Judges and automated tests:** Use the isolated evaluation Worker URL supplied
+with the submission, or run the same flow locally. No shared password or GitHub
+account is required. To generate disposable local credentials:
 
 ```sh
-npx wrangler queues create mirro-ai
-npm run build
-npx wrangler deploy --assets ./dist --keep-vars
+curl -fsS -X POST http://127.0.0.1:8787/api/eval/session
 ```
 
-Workers AI and Queues can incur Cloudflare charges, including for AI requests
-made during local development. The configured model is
-`@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Confirm account limits and pricing
-before enabling public use. The revised diagram prompt and layout are covered
-by mocked-provider tests, not yet verified with the deployed model. Non-summary jobs reject prompts and board input
-above 64 KiB rather than silently omitting content. Whole-board summaries split
-the complete board into at most 4 input chunks, each capped at 64 KiB, and use
-at most 5 model calls; over-limit summaries fail visibly before enqueueing,
-with no partial board edits. AI job history is currently retained without a
-limit, and recovery scans the retained history, so storage usage and
-scalability must be addressed before enabling the service publicly.
+Use `curl.exe` in Windows PowerShell if `curl` is an alias. For a hosted run,
+replace `http://127.0.0.1:8787` with the evaluation Worker origin.
 
-After the preview shows "Offline ready", the app and board cache have been
-prepared for an offline reload. Browser storage eviction or a failed cache
-update can still prevent an offline reload. New objects and existing-object
-move/resize, text and deletion changes are stored locally, scoped to the board and
-identity, and retried idempotently after reconnect.
-If access changes or is denied, unsent changes remain on the device and retry
-when the correct identity or access is restored.
-A change stays pending until the server acknowledges it and the board shows it.
-If a restore removed an offline edit's target, the edit is not applied and the
-deleted content is not revived: the local intent remains on the device with an
-explicit conflict message and can be discarded. Clearing browser storage removes
-locally cached data and any unsent changes. Revocation cannot erase data already
-stored on a device.
+The response contains `board_id`, `owner_token`, `editor_token`,
+`commenter_token`, and `viewer_token`. Open **Evaluation access → Open
+evaluation board**, then paste the board ID and one token. Use separate browser
+profiles for multiple roles on the same board. Treat tokens like passwords;
+do not paste them into issues, screenshots, or the repository.
 
-Use "Close board" to return to the evaluation login. Pending changes remain
-on the device for the same board and identity; closing a board is not sign-out.
+| Role | What to try |
+| --- | --- |
+| Owner | Edit objects, comment, and save or restore named versions. For sharing and member management, use a signed-in owner account. |
+| Editor | Add, move, resize, or edit objects and see those changes in another window. |
+| Commenter | Comment on an object or mention another member without changing canvas objects. |
+| Viewer | Pan, zoom, and read the board; object writes are denied by the server. |
 
-Each accepted edit is persisted before broadcasting. The board recovers from a
-Yjs snapshot and subsequent updates, atomically compacting every 100 edits.
-Named versions are retained separately until explicitly deleted; restores are
-shared edits with an audit record. Broader board and version resource limits,
-the evaluator-enabled deployment, and the 2,000-object performance target
-have not yet been implemented or verified.
+### Required evaluator endpoints
 
-An exploratory local run after adding the state limit created 2,000 stickies
-in 104.49 seconds with ten concurrent API clients. Chrome navigation, test
-login, list population and canvas presence took 6.35 seconds. An earlier run,
-before the request and state limits, measured 90.30 and 1.78 seconds
-respectively. These single runs are not a controlled comparison, did not
-measure complete canvas rendering or panning, and are not deployed
-performance tests. A later local browser run measured 1.52 seconds from
-opening an already populated 2,000-object board to connection, object count
-and canvas paint; creating the objects took 129.69 seconds. A later run using
-the same measurement took 9.996 seconds. The under-two-second target is not
-reliably met locally and has not been verified in production.
-In a separate local Node-only Yjs simulation of 2,000 edits, encoding the full
-state on every edit took 46.42-46.50 seconds versus 37.22-37.53 seconds
-without that check. This excludes storage and network costs and does not
-establish Cloudflare CPU usage.
-The canvas now filters its Konva candidates to the current viewport. In a local
-2,000-object, 1,200-by-800 viewport measurement, 63 candidates reached canvas
-rendering instead of 2,000 (a 96.85% reduction); filtering averaged 0.32 ms per
-pass. The outline renders the first 100 rows and lets users reveal more
-without limiting the board state or canvas. With outline batching, five fresh
-local Chrome contexts opened the same seeded board in 0.56–0.96 seconds from
-click to canvas paint. This test did not measure a cold deployed Worker or
-production network conditions.
-<img width="1144" height="459" alt="image" src="https://github.com/user-attachments/assets/0ca730e1-47bd-4ea4-9a61-3dd056ac04a6" />
+After creating a session, use `Authorization: Bearer <token>` on the object
+routes. `POST` and `PATCH` take JSON. API and browser edits use the same board
+state, so an API edit appears in connected browsers.
 
+| Method and path | Contract |
+| --- | --- |
+| `POST /api/eval/session` | Creates a test board and returns the board ID and four role tokens. |
+| `GET /api/boards/{board_id}/objects` | Returns `{"objects":[...]}` with `id`, `type`, `x`, `y`, `w`, `h`, `text`, and applicable metadata. |
+| `POST /api/boards/{board_id}/objects` | Accepts `type`, `x`, `y`, `w`, `h`, and `text`; returns `{"id":"..."}`. |
+| `PATCH /api/boards/{board_id}/objects/{id}` | Updates supplied fields on an existing object. |
+
+The exact object types are `sticky`, `rect`, `ellipse`, `text`, `connector`,
+and `frame`. Service and database cards are styled `rect` objects.
+
+## Features and how to test them
+
+| Area | Implemented behavior and how to verify it |
+| --- | --- |
+| Auth and permissions | GitHub sign-in, workspaces, private boards, and revocable board invitations. The server enforces owner, editor, commenter, and viewer permissions. Use the [four test roles](#test-logins) to compare allowed and denied writes. |
+| Canvas | Pan and zoom an infinite canvas. Place sticky notes, rectangles, ellipses, text, connectors, and frames. Select, move, and resize objects, attach arrows, and move grouped contents with frames. Try the **API example**, then edit a card and undo or redo it in the same session. |
+| Realtime sync and presence | Browser and API edits converge on the same Yjs board, with WebSocket updates and live named cursors. The [concurrency test](./e2e/board.spec.ts) verifies that ten browser sessions using two evaluator identities all see the concurrent additions. |
+| Offline, reconnect, history | Once **Offline ready** appears, create, move, resize, edit text, or delete an object while disconnected. Reconnect to replay those changes without duplicating acknowledged edits. Disjoint text changes merge; overlaps are surfaced. Save or restore a named version and observe the restore in a second session. |
+| Performance | **Passed the 2,000-object, under-2-second target:** **0.56–0.96 seconds** from opening a pre-seeded board to canvas paint across five fresh Chrome sessions. See the [measurement and test](#2000-object-benchmark). |
+| Comments | Post in an object's comment thread, browse all object comments from the board feed, and use canvas markers to find discussions. Mention a member and open the referenced object from their in-app notification. |
+| AI facilitator | Cluster selected stickies into labeled themes, turn a prompt into editable shapes and attached connectors, or summarize the board with action items. Jobs show progress, and all three outputs sync as board edits with selective undo. The [AI tests](./test/ai.test.ts) verify all three apply-and-undo paths. |
+| Voice-to-sticky | Signed-in owners and editors can record up to 30 seconds, transcribe, review or edit the draft, and confirm an undoable sticky. The [browser test](./e2e/ai.spec.ts) verifies this flow with simulated audio and mocked transcription. Use a GitHub account, not an evaluator token, to try it on the deployed app. |
+| Setup, tests, and deployment | Follow the [setup guide](#local-setup), use the [test logins](#test-logins) and [evaluator endpoints](#required-evaluator-endpoints), run the [test suite](#verification), or follow the separate [production and evaluation deployment steps](./ARCHITECTURE.md#deployment). |
+
+## AI usage log
+
+| Use | Model or tool | What is sent or recorded |
+| --- | --- | --- |
+| Clustering, diagrams, summaries | Cloudflare Workers AI, `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | The operation's prompt and relevant board data are sent only after consent. The board stores job progress and the result needed to apply and undo its edits. |
+| Voice transcription | Cloudflare-hosted `@cf/openai/whisper-large-v3-turbo` | Audio is sent only after **Transcribe**. Mirro does not persist the recording. The note is saved to the board only after **Add sticky note**. |
+| Development | GitHub Copilot | Assisted implementation, debugging, automated tests, and documentation. |
+| Automated verification | Mocked inference; simulated microphone in Chrome | Tests job handling, quota errors, and the voice-to-sticky workflow without consuming inference quota. |
+
+Mirro uses the existing Workers AI binding for both models. It does not require
+an OpenAI API key or fall back to a paid provider. The
+[Workers Free allowance](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+is 10,000 neurons per account per day and resets at 00:00 UTC. When inference
+quota is exhausted, Mirro shows the reset time and manual editing stays available.
+
+## Verification
+
+```sh
+npm run typecheck
+npm test
+npm run test:e2e
+```
+
+Stop the local development Worker before running Playwright: the runner starts
+its own server on port `8787`.
+
+### 2,000-object benchmark
+
+**Result: 0.56–0.96 seconds against a strict target of under 2.00 seconds.**
+Five fresh Chrome contexts each opened the same pre-seeded board in a controlled
+benchmark. The timer starts at **Open board** and ends after the client connects,
+reports all 2,000 objects, and paints the canvas. Seeding is outside the timer;
+this result is not a hosted latency guarantee.
+
+The [Playwright performance test](./e2e/performance.spec.ts) seeds exactly
+2,000 objects, enforces the same time limit, and checks that the outline starts
+at 100 entries and can reveal the next batch. Run the test with
+`MIRRO_PERF=1 npm run test:e2e -- performance.spec.ts` in Bash, or
+`$env:MIRRO_PERF='1'; npm run test:e2e -- performance.spec.ts` in PowerShell.
+
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the system diagram, data model,
+deployment separation, and engineering trade-offs.
