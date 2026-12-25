@@ -191,3 +191,5 @@ The canvas now filters its Konva candidates to the current viewport. In a local
 rendering instead of 2,000 (a 96.85% reduction); filtering averaged 0.32 ms per
 pass. The object list remains complete. This is not an end-to-end two-second
 measurement.
+<img width="1144" height="459" alt="image" src="https://github.com/user-attachments/assets/0ca730e1-47bd-4ea4-9a61-3dd056ac04a6" />
+
