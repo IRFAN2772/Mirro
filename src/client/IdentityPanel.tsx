@@ -44,7 +44,9 @@ export function IdentityPanel({
   const [accountOpen, setAccountOpen] = useState(false);
   const [creatingBoard, setCreatingBoard] = useState(false);
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [accountReady, setAccountReady] = useState(false);
   const handledActiveBoard = useRef<string | undefined>(undefined);
+  const attemptedInvite = useRef('');
   const workspaceDialog = useRef<HTMLDialogElement>(null);
   const topAccountButtonRef = useRef<HTMLButtonElement>(null);
   const accountMenuRef = useRef<HTMLDivElement>(null);
@@ -92,6 +94,7 @@ export function IdentityPanel({
           setBoards(initialBoards);
         }
         setWorkspaces(result.workspaces);
+        setAccountReady(true);
         loaded = true;
         setError((current) => current === 'Unable to load your account.' ? '' : current);
       })
@@ -108,6 +111,46 @@ export function IdentityPanel({
       controller.abort();
     };
   }, []);
+
+  useEffect(() => {
+    if (!user || !accountReady || busy) return;
+    const controller = new AbortController();
+    let refreshing = false;
+    async function refresh() {
+      if (refreshing || !navigator.onLine || document.hidden) return;
+      refreshing = true;
+      try {
+        const response = await fetch('/api/workspaces', { signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const { workspaces: nextWorkspaces } = await response.json() as { workspaces: Workspace[] };
+        const selected = nextWorkspaces.find((item) => item.id === workspace) ?? nextWorkspaces[0];
+        const nextBoards = selected ? await readBoards(selected.id, controller.signal) : [];
+        if (controller.signal.aborted) return;
+        setWorkspaces(nextWorkspaces);
+        setWorkspace(selected?.id ?? '');
+        setBoards(nextBoards);
+        setError((current) => current === 'Unable to refresh your workspaces and boards.' ? '' : current);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        console.error('Unable to refresh workspaces and boards', cause);
+        setError('Unable to refresh your workspaces and boards.');
+      } finally {
+        refreshing = false;
+      }
+    }
+    const timer = window.setInterval(() => void refresh(), 5000);
+    const resume = () => void refresh();
+    window.addEventListener('focus', resume);
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener('focus', resume);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [user, accountReady, workspace, busy]);
 
   useEffect(() => {
     if (!activeBoard) { handledActiveBoard.current = undefined; return; }
@@ -152,6 +195,12 @@ export function IdentityPanel({
       });
     return () => controller.abort();
   }, [invite]);
+
+  useEffect(() => {
+    if (!user || !accountReady || !invite || !inviteRole || activeBoard || attemptedInvite.current === invite) return;
+    attemptedInvite.current = invite;
+    void acceptInvite();
+  }, [user, accountReady, invite, inviteRole, activeBoard]);
 
   useEffect(() => {
     if (!accountOpen) return;
@@ -277,8 +326,17 @@ export function IdentityPanel({
       const value = await response.json() as { role: Role };
       const boardId = invite.slice(0, 64);
       const detailsResponse = await fetch(`/api/boards/${boardId}`);
-      const details = detailsResponse.ok ? await detailsResponse.json() as Board : null;
-      onOpen(boardId, value.role, `user:${user.id}`, details?.name);
+      if (!detailsResponse.ok) throw new Error(`HTTP ${detailsResponse.status}`);
+      const details = await detailsResponse.json() as Board;
+      const workspaceResponse = await fetch('/api/workspaces');
+      if (!workspaceResponse.ok) throw new Error(`HTTP ${workspaceResponse.status}`);
+      const { workspaces: nextWorkspaces } = await workspaceResponse.json() as { workspaces: Workspace[] };
+      const nextBoards = await readBoards(details.workspace_id);
+      setWorkspaces(nextWorkspaces);
+      setWorkspace(details.workspace_id);
+      setBoards(nextBoards);
+      handledActiveBoard.current = boardId;
+      onOpen(boardId, value.role, `user:${user.id}`, details.name);
       sessionStorage.removeItem('mirro:invitation');
       window.history.replaceState({}, '', window.location.pathname);
       setInvite('');

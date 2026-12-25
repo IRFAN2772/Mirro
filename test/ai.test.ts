@@ -130,7 +130,7 @@ it('rejects AI initiation from a viewer before enqueueing', async () => {
   expect(messages).toEqual([]);
 });
 
-it('keeps the default deployment independent of an unprovisioned AI queue', async () => {
+it('returns a clear error when AI is not configured', async () => {
   const current = await session();
   const response = await worker.fetch(
     new Request(`http://mirro.test/api/boards/${current.board_id}/ai`, {
@@ -138,7 +138,7 @@ it('keeps the default deployment independent of an unprovisioned AI queue', asyn
       headers: { ...auth(current.editor_token), 'idempotency-key': crypto.randomUUID() },
       body: JSON.stringify({ operation: 'summary', prompt: 'Summarize', consent: true }),
     }),
-    env,
+    { ...env, AI: undefined, AI_QUEUE: undefined, AI_MODEL: undefined },
   );
   expect(response.status).toBe(503);
 });

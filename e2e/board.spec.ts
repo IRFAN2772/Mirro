@@ -177,6 +177,88 @@ test('creating a board opens it immediately', async ({ page }) => {
   await expect(page.getByRole('menuitem', { name: 'Sign out' })).toBeVisible();
 });
 
+for (const existingWorkspace of [false, true]) test(`signing in through an invitation opens its board and workspace (existing workspace: ${existingWorkspace})`, async ({ page }) => {
+  const boardId = 'a'.repeat(64);
+  const token = `${boardId}.00000000-0000-4000-8000-000000000002`;
+  let accepted = false;
+  let signedIn = false;
+  await page.route('**/api/auth/session', (route) => route.fulfill(signedIn
+    ? { json: { user: { id: '00000000-0000-4000-8000-000000000001', github_login: 'guest', display_name: null } } }
+    : { status: 401 }));
+  await page.route('**/api/invitations/*', (route) => {
+    if (route.request().method() === 'POST') accepted = true;
+    return route.fulfill({ json: { role: 'editor' } });
+  });
+  await page.route('**/api/workspaces', (route) => route.fulfill({
+    json: { workspaces: [
+      ...(existingWorkspace ? [{ id: 'existing', name: 'Existing workspace' }] : []),
+      ...(accepted ? [{ id: 'shared', name: 'Shared workspace' }] : []),
+    ] },
+  }));
+  await page.route('**/api/workspaces/existing/boards', (route) => route.fulfill({ json: { boards: [] } }));
+  await page.route('**/api/workspaces/shared/boards', (route) => route.fulfill({
+    json: { boards: [{ id: boardId, workspace_id: 'shared', name: 'Shared board', role: 'editor' }] },
+  }));
+  await page.route(`**/api/boards/${boardId}`, (route) => route.fulfill({
+    json: { id: boardId, workspace_id: 'shared', name: 'Shared board', role: 'editor' },
+  }));
+  await page.goto(`/?invite=${token}`);
+  await expect(page.getByText('Sign in to accept.')).toBeVisible();
+  signedIn = true;
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Shared board' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Shared workspace Workspace' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Boards' }).getByRole('button', { name: /Shared board/ }))
+    .toBeVisible();
+  await expect(page.getByText('Invitation: editor access')).toHaveCount(0);
+  expect(accepted).toBe(true);
+});
+
+test('a board created on another device appears without reloading', async ({ browser }) => {
+  const boards: Array<{ id: string; workspace_id: string; name: string; role: string }> = [];
+  const workspaces = [{ id: 'workspace', name: 'My workspace' }];
+  const pages = [await browser.newPage(), await browser.newPage()];
+  for (const page of pages) {
+    await page.route('**/api/auth/session', (route) => route.fulfill({
+      json: { user: { id: '00000000-0000-4000-8000-000000000001', github_login: 'designer', display_name: null } },
+    }));
+    await page.route('**/api/workspaces', (route) => {
+      if (route.request().method() === 'POST') {
+        const { name } = route.request().postDataJSON() as { name: string };
+        const created = { id: 'second', name };
+        workspaces.push(created);
+        return route.fulfill({ json: created });
+      }
+      return route.fulfill({ json: { workspaces } });
+    });
+    await page.route('**/api/workspaces/workspace/boards', async (route) => {
+      if (route.request().method() === 'POST') {
+        const { name } = route.request().postDataJSON() as { name: string };
+        const board = { id: 'a'.repeat(64), workspace_id: 'workspace', name, role: 'owner' };
+        boards.push(board);
+        await route.fulfill({ json: board });
+      } else {
+        await route.fulfill({ json: { boards } });
+      }
+    });
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: 'My workspace Workspace' })).toBeVisible();
+  }
+  await pages[0].getByRole('button', { name: 'New board', exact: true }).click();
+  await pages[0].getByRole('textbox', { name: 'New board', exact: true }).fill('Another device board');
+  await pages[0].getByRole('button', { name: 'Create board' }).click();
+  await expect(pages[1].getByRole('navigation', { name: 'Boards' })
+    .getByRole('button', { name: /Another device board/ })).toBeVisible({ timeout: 8000 });
+  await pages[0].getByRole('button', { name: 'My workspace Workspace' }).click();
+  await pages[0].getByRole('button', { name: 'New workspace', exact: true }).click();
+  await pages[0].getByRole('textbox', { name: 'Workspace name' }).fill('Another workspace');
+  await pages[0].getByRole('button', { name: 'Create workspace' }).click();
+  await pages[1].getByRole('button', { name: 'My workspace Workspace' }).click();
+  await expect(pages[1].getByLabel('Switch workspace').getByRole('option', { name: 'Another workspace' }))
+    .toHaveCount(1, { timeout: 8000 });
+  await Promise.all(pages.map((page) => page.close()));
+});
+
 test('the API example creates real connected objects and opens the outline', async ({ page, request }) => {
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; owner_token: string } = await response.json();

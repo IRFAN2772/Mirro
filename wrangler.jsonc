@@ -5,7 +5,13 @@
   "compatibility_date": "2026-12-01",
   "vars": {
     "EVAL_ENABLED": "false",
-    "EVAL_SESSION_LIMIT": "50"
+    "EVAL_SESSION_LIMIT": "50",
+    "AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+  },
+  "ai": { "binding": "AI" },
+  "queues": {
+    "producers": [{ "binding": "AI_QUEUE", "queue": "mirro-ai" }],
+    "consumers": [{ "queue": "mirro-ai", "max_batch_size": 1, "max_concurrency": 1 }]
   },
   "d1_databases": [
     {

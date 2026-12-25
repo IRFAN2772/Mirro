@@ -97,8 +97,8 @@ local OAuth, copy `.dev.vars.example` to `.dev.vars` and set
 must exactly match the GitHub OAuth app callback. For deployment, configure the
 same names in the Worker environment and use the platform's secret mechanism
 for the client secret. No credentials are included in this repository. If any
-are absent, sign-in returns HTTP 503. Live GitHub login has not been claimed or
-verified.
+are absent, sign-in returns HTTP 503. GitHub sign-in has been verified on the
+existing deployment.
 
 Board roles are stored and changed in the board Durable Object. D1 stores
 account, workspace, board-discovery, and limited membership records only; D1
@@ -108,11 +108,14 @@ editor, commenter, or viewer access, expire, require sign-in, and can be
 revoked without removing members who already redeemed them. An invitation with
 a lower role never downgrades an existing member. Revoking a member closes
 their active board sockets and subsequent board requests are re-authorized.
+After sign-in, an invitation opens its shared board automatically when no board
+is already open. Otherwise, use **Accept invitation** to switch boards.
+Workspace and board lists refresh every five seconds while the page is visible,
+and on focus or reconnection; board content uses the board WebSocket.
 
 ## Current limitations
 
-This is not yet a production application. Live GitHub OAuth has not been
-verified; multi-selection, automatic history checkpoints,
+This is not yet a production application. Multi-selection, automatic history checkpoints,
 comment deletion or editing, and exports are not implemented. The preview can
 move and resize existing objects offline. Existing-object geometry changes are
 stored per board and identity, replayed as idempotent partial updates after
@@ -141,9 +144,21 @@ through asynchronous jobs, and authorized editors can selectively undo results
 using a job ID. Before sending content, the preview asks for consent to use
 Cloudflare Workers AI. A request and its retry key are saved locally for
 recovery; clearing browser storage removes them. Another editor can load a
-shared job ID to undo its changes. These flows have not been verified with a
-real model or deployed queue. AI is not configured in the default deployment;
-requests return HTTP 503. Non-summary jobs reject prompts and board input
+shared job ID to undo its changes. The Worker configuration uses Workers AI and
+the `mirro-ai` queue. Before deploying it, check whether that queue already
+exists with `npx wrangler queues list`, and create it if needed:
+
+```sh
+npx wrangler queues create mirro-ai
+npm run build
+npx wrangler deploy --assets ./dist --keep-vars
+```
+
+Workers AI and Queues can incur Cloudflare charges, including for AI requests
+made during local development. The configured model is
+`@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Confirm account limits and pricing
+before enabling public use. These flows have not yet been verified with a real
+model and deployed queue. Non-summary jobs reject prompts and board input
 above 64 KiB rather than silently omitting content. Whole-board summaries split
 the complete board into at most 4 input chunks, each capped at 64 KiB, and use
 at most 5 model calls; over-limit summaries fail visibly before enqueueing,
