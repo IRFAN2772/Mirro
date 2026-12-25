@@ -221,6 +221,34 @@ async function fetchHistory(session: Session, signal?: AbortSignal): Promise<His
   return { versions: value.versions, restores: value.restores };
 }
 
+const outlineBatchSize = 100;
+
+function BoardOutline({ objects, selectedId, onSelect }: {
+  objects: BoardObject[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const [limit, setLimit] = useState(outlineBatchSize);
+  return <>
+    <h2>Board objects <span>{objects.length}</span></h2>
+    <ul className="object-list">
+      {objects.slice(0, limit).map((object) => (
+        <li key={object.id}>
+          <button
+            type="button"
+            className={selectedId === object.id ? 'object-item selected' : 'object-item'}
+            aria-label={`Select ${object.text || `Untitled ${object.type}`}`}
+            onClick={() => onSelect(object.id)}
+          >{object.text || `Untitled ${object.type}`}</button>
+        </li>
+      ))}
+    </ul>
+    {objects.length > limit && (
+      <button type="button" onClick={() => setLimit((current) => current + outlineBatchSize)}>Show more objects</button>
+    )}
+  </>;
+}
+
 function BoardShape({
   object, objects, geometry, selected, editable, connecting, bend, onSelect, onEditText,
   onConnectionStart, onConnectionEnd, onInteractionStart, onInteractionMove, onInteractionEnd,
@@ -1760,21 +1788,9 @@ export function App() {
               <p className="edit-warning">Move and resize changes are saved on this device until reconnect.</p>
             )}
           </>}
-          {(drawer === 'outline' || showAll) && <>
-            <h2>Board objects <span>{visibleObjects.length}</span></h2>
-            <ul className="object-list">
-              {visibleObjects.map((object) => (
-                <li key={object.id}>
-                  <button
-                    type="button"
-                    className={selectedId === object.id ? 'object-item selected' : 'object-item'}
-                    aria-label={`Select ${object.text || `Untitled ${object.type}`}`}
-                    onClick={() => setSelectedId(object.id)}
-                  >{object.text || `Untitled ${object.type}`}</button>
-                </li>
-              ))}
-            </ul>
-          </>}
+          {(drawer === 'outline' || showAll) && (
+            <BoardOutline key={session.board} objects={visibleObjects} selectedId={selectedId} onSelect={setSelectedId} />
+          )}
           {(drawer === 'notifications' || showAll) && (
             <section className="notifications" aria-label="Notifications">
               <h2>Unread notifications <span>{unread.length}</span></h2>

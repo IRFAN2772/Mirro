@@ -246,7 +246,10 @@ establish Cloudflare CPU usage.
 The canvas now filters its Konva candidates to the current viewport. In a local
 2,000-object, 1,200-by-800 viewport measurement, 63 candidates reached canvas
 rendering instead of 2,000 (a 96.85% reduction); filtering averaged 0.32 ms per
-pass. The object list remains complete. This is not an end-to-end two-second
-measurement.
+pass. The outline renders the first 100 rows and lets users reveal more
+without limiting the board state or canvas. With outline batching, five fresh
+local Chrome contexts opened the same seeded board in 0.56–0.96 seconds from
+click to canvas paint. This test did not measure a cold deployed Worker or
+production network conditions.
 <img width="1144" height="459" alt="image" src="https://github.com/user-attachments/assets/0ca730e1-47bd-4ea4-9a61-3dd056ac04a6" />
 

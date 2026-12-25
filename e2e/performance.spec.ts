@@ -33,4 +33,12 @@ test('a 2,000-object board opens and paints within two seconds', async ({ page, 
   const elapsed = Date.now() - start;
   console.log(`Board open to canvas paint: ${elapsed} ms`);
   expect(elapsed).toBeLessThan(2_000);
+
+  const outline = page.locator('.object-list').getByRole('button');
+  await expect(outline).toHaveCount(100);
+  await page.getByRole('button', { name: 'Show more objects' }).click();
+  await expect(outline).toHaveCount(200);
+  const lastObject = outline.last();
+  await lastObject.scrollIntoViewIfNeeded();
+  await expect(lastObject).toBeInViewport();
 });
