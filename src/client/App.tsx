@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  ArrowUpRight, Bell, Box, Boxes, Check, ChevronRight, CircleHelp, Database, Frame, Hand, Layers, List, Maximize,
+  MessageSquare, Minus, MousePointer2, PanelLeftClose, Plus, Redo2, Send, Share2, Sparkles, StickyNote,
+  Trash2, Type, Undo2, X,
+} from 'lucide-react';
 import type Konva from 'konva';
-import { Arrow, Ellipse, Group, Layer, Rect, Stage, Text, Transformer } from 'react-konva';
+import { Arrow, Ellipse, Group, Layer, Path, Rect, Stage, Text, Transformer } from 'react-konva';
 import * as Y from 'yjs';
 import {
-  commentLimitError, connectorPoints, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
+  architectureKinds, commentLimitError, connectorPoints, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
   maxContentRequestBytes, notificationLimitError, objectTypes, readObjects, versionLimitError,
   type BoardComment, type BoardMember, type BoardNotification, type BoardObject, type ObjectInput,
 } from '../shared/board';
@@ -15,7 +20,7 @@ import { readPending, removePending, savePending, type PendingGeometry, type Pen
 import type { Role } from '../shared/identity';
 import { arrowLayout, objectsInViewport } from './viewport';
 
-type Session = { board: string; role: Role; userId: string };
+type Session = { board: string; role: Role; userId: string; name?: string };
 type Cursor = { name: Role; x: number; y: number };
 type Version = { id: string; name: string; created_at: number };
 type Restore = { id: string; version_id: string; actor_id: string; actor_role: Role; created_at: number };
@@ -23,14 +28,21 @@ type History = { versions: Version[]; restores: Restore[] };
 type Geometry = Pick<BoardObject, 'id' | 'x' | 'y' | 'w' | 'h'>;
 type ObjectPatch =
   Partial<Pick<BoardObject, 'type' | 'x' | 'y' | 'w' | 'h' | 'text'>> &
-  { startId?: string | null; endId?: string | null; frameId?: string | null };
+  { architectureKind?: BoardObject['architectureKind'] | null; startId?: string | null; endId?: string | null; frameId?: string | null };
 type GeometryChange = { id: string; patch: PendingGeometry };
 type ObjectChange = { id: string; patch: ObjectPatch };
 type UndoEntry =
   | { kind: 'patch'; id: string; before: ObjectPatch; after: ObjectPatch }
   | { kind: 'lifecycle'; action: 'create' | 'delete'; object: BoardObject; operationId?: string };
-type Tool = 'select' | BoardObject['type'];
+type Tool = 'select' | 'pan' | 'database' | BoardObject['type'];
+type Drawer = 'comments' | 'outline' | 'ai' | 'history' | 'notifications';
 type TextDraft = { id: string; text: string; base: string };
+
+const canvasTools = [
+  ['select', 'Select', MousePointer2], ['pan', 'Pan', Hand], ['rect', 'Service', Box],
+  ['database', 'Database', Database], ['text', 'Text', Type], ['sticky', 'Note', StickyNote],
+  ['connector', 'Connect', ArrowUpRight], ['frame', 'Frame', Frame],
+] as const;
 
 const oversizedPendingError = 'A saved change exceeds the server size limit. It remains on this device and was not applied.';
 const capacityPendingError = "A saved change would exceed the board's 7 MiB limit. It remains on this device and was not applied.";
@@ -50,10 +62,8 @@ function memberSuffix(id: string, members: BoardMember[]): string {
   return id;
 }
 
-async function fetchComments(
-  session: Session, objectId: string, signal?: AbortSignal,
-): Promise<BoardComment[]> {
-  const response = await fetch(`/api/boards/${session.board}/objects/${objectId}/comments`, {
+async function fetchComments(session: Session, signal: AbortSignal): Promise<BoardComment[]> {
+  const response = await fetch(`/api/boards/${session.board}/comments`, {
     headers: { 'x-mirro-identity': session.userId },
     signal,
   });
@@ -61,9 +71,22 @@ async function fetchComments(
   const value: unknown = await response.json();
   if (!value || typeof value !== 'object' || !('comments' in value) ||
     !Array.isArray(value.comments) || !value.comments.every(isBoardComment)) {
-    throw new Error('Invalid comment thread');
+    throw new Error('Invalid board comments');
   }
   return value.comments;
+}
+
+function mergeComments(current: BoardComment[], incoming: BoardComment[]) {
+  const byId = new Map(current.map((comment) => [comment.id, comment]));
+  for (const comment of incoming) byId.set(comment.id, comment);
+  if (byId.size === current.length) return current;
+  return [...byId.values()].sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+}
+
+function keepReadNotifications(current: BoardNotification[], incoming: BoardNotification[]) {
+  const read = new Map(current.filter((item) => item.read_at !== undefined).map((item) => [item.id, item.read_at]));
+  return incoming.map((item) => item.read_at === undefined && read.has(item.id)
+    ? { ...item, read_at: read.get(item.id) } : item);
 }
 
 async function fetchMembers(session: Session, signal?: AbortSignal): Promise<BoardMember[]> {
@@ -141,7 +164,7 @@ async function fetchHistory(session: Session, signal?: AbortSignal): Promise<His
 }
 
 function BoardShape({
-  object, objects, geometry, selected, editable, connecting, onSelect, onEditText,
+  object, objects, geometry, selected, editable, connecting, bend, onSelect, onEditText,
   onConnectionStart, onConnectionEnd, onInteractionStart, onInteractionMove, onInteractionEnd,
 }: {
   object: BoardObject;
@@ -150,6 +173,7 @@ function BoardShape({
   selected: boolean;
   editable: boolean;
   connecting: boolean;
+  bend: number;
   onSelect: () => void;
   onEditText: () => void;
   onConnectionStart: () => void;
@@ -164,8 +188,17 @@ function BoardShape({
   const interactionAnchor = useRef<string | null>(null);
   const { text, type } = object;
   const { x, y, w, h } = geometry ?? object;
+  const kind = object.architectureKind;
+  const card = type === 'rect' && kind;
+  const database = kind === 'database';
+  const cardIcon = database
+    ? 'M20 5a8 3 0 1 0-16 0a8 3 0 1 0 16 0M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0'
+    : kind === 'client' ? 'M2 3h20v14H2zM8 21h8m-4-4v4'
+      : kind === 'queue' ? 'M4 4h16v4H4zM4 10h16v4H4zM4 16h16v4H4z'
+        : kind === 'gateway' ? 'M7 3a2 2 0 1 0 0 4a2 2 0 1 0 0-4M7 7v12m0 0a2 2 0 1 0 0 4a2 2 0 1 0 0-4M7 15c0-4 10-3 10-8m0 0a2 2 0 1 0 0-4a2 2 0 1 0 0 4'
+          : 'm18 6 6 6-6 6M6 6l-6 6 6 6m8-14-4 16';
   const [x1, y1, x2, y2] = connectorPoints({ ...object, x, y, w, h }, objects);
-  const line = arrowLayout([x1 - x, y1 - y, x2 - x, y2 - y]);
+  const line = arrowLayout([x1 - x, y1 - y, x2 - x, y2 - y], bend);
 
   useEffect(() => {
     transformer.current?.nodes(selected && editable && group.current ? [group.current] : []);
@@ -200,12 +233,32 @@ function BoardShape({
           onInteractionEnd({ id: object.id, patch: { x: event.target.x(), y: event.target.y() } });
         }}
       >
-        {type === 'ellipse' ? (
+        {card ? (
+          <>
+            <Rect width={w} height={h} cornerRadius={kind === 'queue' ? 20 : 8}
+              fill={database ? '#edf8ee' : kind === 'queue' ? '#f8f3ed' : '#f9fafa'}
+              stroke={selected ? '#2456d5' : database ? '#648471' : kind === 'queue' ? '#a77a43' : '#526079'}
+              strokeWidth={selected ? 2 : 1.5} dash={kind === 'gateway' ? [5, 4] : undefined}
+              shadowColor="#d5dfed" shadowOffset={{ x: 2, y: 3 }} />
+            {w >= 74 && h >= 40 && <>
+              <Rect x={8} y={(h - 34) / 2} width={33} height={34} cornerRadius={5}
+                fill={database ? '#e1f0e4' : kind === 'queue' ? '#f2e8d8' : '#eaf0f9'} listening={false} />
+              <Path x={14} y={(h - 22) / 2} scaleX={0.9} scaleY={0.9} data={cardIcon}
+                stroke={database ? '#486952' : '#35558a'} strokeWidth={1.8}
+                lineCap="round" lineJoin="round" listening={false} />
+            </>}
+            <Text x={w >= 74 && h >= 40 ? 49 : 5} y={Math.max(2, h / 2 - 14)}
+              width={Math.max(1, w - (w >= 74 && h >= 40 ? 55 : 10))} height={Math.min(26, h)}
+              text={text || 'Untitled'} fill="#172438" fontSize={12} fontStyle="bold" ellipsis />
+            {w >= 74 && h >= 40 && <Text x={49} y={h / 2 + 3} text={kind[0].toUpperCase() + kind.slice(1)}
+              width={w - 55} fontSize={11} fill="#58677c" listening={false} />}
+          </>
+        ) : type === 'ellipse' ? (
           <Ellipse x={w / 2} y={h / 2} radiusX={w / 2} radiusY={h / 2} fill="#e1e8ff"
             stroke={selected && connecting ? '#5148d7' : '#6472b5'} strokeWidth={selected && connecting ? 3 : 1} />
         ) : type === 'connector' ? (
-          <Arrow points={line.points} bezier stroke="#495278" fill="#495278" strokeWidth={2}
-            pointerLength={10} pointerWidth={8} hitStrokeWidth={12} />
+          <Arrow points={line.points} bezier stroke="#64748b" fill="#64748b" strokeWidth={1.5}
+            pointerLength={8} pointerWidth={7} hitStrokeWidth={12} />
         ) : type !== 'text' ? (
           <Rect width={w} height={h}
             fill={type === 'sticky' ? '#fff1aa' : '#f0f3ff'} opacity={type === 'frame' ? 0.12 : 1}
@@ -214,12 +267,14 @@ function BoardShape({
         ) : <Rect width={w} height={h} fill="rgba(0,0,0,0.001)"
           stroke={selected && connecting ? '#5148d7' : undefined} />}
         {type === 'frame' && <Rect width={w} height={28} fill="#dfe4ff" />}
-        <Text
+        {!card && <Text
           x={type === 'connector' ? line.labelX : 10}
           y={type === 'connector' ? line.labelY : 10}
           width={type === 'connector' ? 120 : Math.max(w - 20, 1)}
-          text={text} fontSize={15} fill="#202640"
-        />
+          text={text} fontSize={type === 'connector' ? 11 : 15} fill="#172438"
+          align={type === 'connector' ? 'center' : 'left'}
+          fontFamily={type === 'connector' ? 'monospace' : 'Inter, system-ui, sans-serif'}
+        />}
       </Group>
       {selected && editable && type !== 'connector' && (
         <Transformer
@@ -297,12 +352,21 @@ export function App() {
   const [commentText, setCommentText] = useState('');
   const [commentsBusy, setCommentsBusy] = useState(false);
   const [commentsError, setCommentsError] = useState('');
+  const [commentLoadError, setCommentLoadError] = useState('');
+  const [commentRefresh, setCommentRefresh] = useState(0);
+  const commentRequest = useRef<AbortController | null>(null);
   const [members, setMembers] = useState<BoardMember[]>([]);
   const [notifications, setNotifications] = useState<BoardNotification[]>([]);
   const [notificationsError, setNotificationsError] = useState('');
   const [interacting, setInteracting] = useState(false);
-  const [size, setSize] = useState({ width: window.innerWidth, height: window.innerHeight });
+  const [size, setSize] = useState({ width: 1, height: 1 });
+  const [sidebar, setSidebar] = useState(true);
+  const [drawer, setDrawer] = useState<Drawer | null>('comments');
+  const [dialog, setDialog] = useState<'share' | 'help' | 'members' | null>(null);
+  const [accountTrigger, setAccountTrigger] = useState<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ x: 0, y: 0, scale: 1 });
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
@@ -343,7 +407,8 @@ export function App() {
         !('role' in value) || !isRole(value.role)) {
         throw new Error('Invalid saved session');
       }
-      setSession({ board: value.board, userId: value.userId, role: value.role });
+      setSession({ board: value.board, userId: value.userId, role: value.role,
+        name: 'name' in value && typeof value.name === 'string' ? value.name : undefined });
       setSessionSaved(true);
     } catch (cause) {
       console.error('Unable to restore the board session', cause);
@@ -377,10 +442,18 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const resize = () => setSize({ width: window.innerWidth, height: window.innerHeight });
-    window.addEventListener('resize', resize);
-    return () => window.removeEventListener('resize', resize);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      setSize({ width: contentRect.width, height: contentRect.height });
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
+  }, [dialog]);
 
   useEffect(() => {
     if (!session) return;
@@ -652,7 +725,7 @@ export function App() {
           retry = window.setTimeout(send, 5000);
           return;
         }
-        if (response.status === 404 || response.status === 409) {
+        if (response.status === 400 || response.status === 404 || response.status === 409) {
           if (!active) return;
           const conflict = response.status === 409
             ? await response.clone().json().catch(() => null) as { code?: unknown } | null
@@ -711,8 +784,10 @@ export function App() {
     return () => controller.abort();
   }, [session, status]);
 
-  function openAccountBoard(boardId: string, role: Role, userId: string) {
-    const next = { board: boardId, role, userId };
+  function openAccountBoard(boardId: string, role: Role, userId: string, name?: string) {
+    if (session?.board === boardId && session.userId === userId) return;
+    if (session && !closeBoard()) return;
+    const next = { board: boardId, role, userId, name };
     setSession(next);
     setBoard('');
     setStatus('Not connected');
@@ -742,7 +817,7 @@ export function App() {
         ]);
         if (!active) return;
         setMembers(nextMembers);
-        setNotifications(nextNotifications);
+        setNotifications((current) => keepReadNotifications(current, nextNotifications));
         setNotificationsError('');
       } catch (cause) {
         if (!active || controller.signal.aborted) return;
@@ -759,28 +834,33 @@ export function App() {
     };
   }, [session, status]);
 
+  useEffect(() => { setCommentText(''); setCommentsError(''); }, [session, selectedConfirmedId]);
+  useEffect(() => () => commentRequest.current?.abort(), [session]);
+
   useEffect(() => {
-    setCommentText('');
-    if (!session || !selectedConfirmedId) {
-      setComments([]);
-      setCommentsBusy(false);
-      setCommentsError('');
-      return;
-    }
+    if (!session || status !== 'Connected') return;
     const controller = new AbortController();
-    setCommentsBusy(true);
-    setCommentsError('');
-    void fetchComments(session, selectedConfirmedId, controller.signal).then((value) => {
-      if (!controller.signal.aborted) setComments(value);
-    }).catch((cause) => {
-      if (controller.signal.aborted) return;
-      console.error('Unable to load comments', cause);
-      setCommentsError('Unable to load comments. Refresh the thread to retry.');
-    }).finally(() => {
-      if (!controller.signal.aborted) setCommentsBusy(false);
-    });
-    return () => controller.abort();
-  }, [session, selectedConfirmedId]);
+    let loading = false;
+    const load = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const value = await fetchComments(session, controller.signal);
+        if (controller.signal.aborted) return;
+        setComments((current) => mergeComments(current, value));
+        setCommentLoadError('');
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        console.error('Unable to load board comments', cause);
+        setCommentLoadError('Unable to load comments. Refresh comments to retry.');
+      } finally {
+        loading = false;
+      }
+    };
+    void load();
+    const interval = window.setInterval(() => void load(), 10_000);
+    return () => { controller.abort(); window.clearInterval(interval); };
+  }, [session, status, commentRefresh]);
 
   async function openBoard(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -816,7 +896,7 @@ export function App() {
     }
   }
 
-  function createObject(input: ObjectInput): string | null {
+  function createObject(input: ObjectInput, sequence = 0): string | null {
     if (!session || !localReady || (session.role !== 'owner' && session.role !== 'editor')) return null;
     setError('');
     try {
@@ -825,7 +905,7 @@ export function App() {
         id: crypto.randomUUID(),
         input,
         sent: false,
-        createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)),
+        createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)) + sequence,
       };
       if (new TextEncoder().encode(JSON.stringify(item.input)).byteLength > maxContentRequestBytes) {
         setError('This object exceeds the 256 KiB limit. Your text remains in the input.');
@@ -840,6 +920,25 @@ export function App() {
       setError('Unable to save this change locally. Your text remains in the input.');
       return null;
     }
+  }
+
+  function addApiExample() {
+    const nodes = [['Browser', 'client'], ['API', 'service'], ['Database', 'database']] as const;
+    const startX = 78;
+    const y = 180;
+    const ids: string[] = [];
+    for (const [index, [text, architectureKind]] of nodes.entries()) {
+      const id = createObject({ type: 'rect', x: startX + index * 262, y, w: 140, h: 76, text, architectureKind }, index);
+      if (!id) return;
+      ids.push(id);
+    }
+    for (const [index, text] of ['HTTPS', 'SQL'].entries()) {
+      if (!createObject({
+        type: 'connector', x: startX + index * 262 + 140, y: y + 38, w: 122, h: 1, text,
+        startId: ids[index], endId: ids[index + 1],
+      }, nodes.length + index)) return;
+    }
+    fitBounds(startX, y, startX + 664, y + 76);
   }
 
   function addObject(event: FormEvent<HTMLFormElement>) {
@@ -1087,20 +1186,20 @@ export function App() {
   });
 
   function closeBoard() {
-    if (lifecycleBusyRef.current || pendingGeometryRef.current) return;
+    if (lifecycleBusyRef.current || pendingGeometryRef.current || historyBusy) return false;
     const warnings = [
       pending.length ? 'Pending changes will remain on this device for this identity.' : '',
       objectText.trim() ? 'Text in the input is not saved and will be lost.' : '',
       textDraft && textDraft.text !== textDraft.base ? 'The canvas text draft is not saved and will be lost.' : '',
       textDirty.current ? 'The selected object text is not saved and will be lost.' : '',
     ].filter(Boolean);
-    if (warnings.length && !window.confirm(`${warnings.join(' ')} Close the board?`)) return;
+    if (warnings.length && !window.confirm(`${warnings.join(' ')} Close the board?`)) return false;
     try {
       sessionStorage.removeItem('mirro:active-board');
     } catch (cause) {
       console.error('Unable to close the board session', cause);
       setError('Unable to close this board session.');
-      return;
+      return false;
     }
     setSession(null);
     setBoard('');
@@ -1129,11 +1228,15 @@ export function App() {
     setCommentText('');
     setCommentsBusy(false);
     setCommentsError('');
+    setCommentLoadError('');
     setInteracting(false);
     setDragPreview(null);
     setTool('select');
     setConnectorStart(null);
     setTextDraft(null);
+    setDrawer('comments');
+    setDialog(null);
+    return true;
   }
 
   async function refreshHistory() {
@@ -1231,23 +1334,11 @@ export function App() {
     }
   }
 
-  async function refreshComments() {
-    if (!session || !selectedConfirmedId) return;
-    setCommentsBusy(true);
-    setCommentsError('');
-    try {
-      setComments(await fetchComments(session, selectedConfirmedId));
-    } catch (cause) {
-      console.error('Unable to refresh comments', cause);
-      setCommentsError('Unable to refresh comments.');
-    } finally {
-      setCommentsBusy(false);
-    }
-  }
-
   async function addComment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!session || !selectedConfirmedId || !commentText.trim()) return;
+    if (!session || !selectedConfirmedId || !commentText.trim() || commentRequest.current) return;
+    const controller = new AbortController();
+    commentRequest.current = controller;
     setCommentsBusy(true);
     setCommentsError('');
     try {
@@ -1260,8 +1351,10 @@ export function App() {
             'x-mirro-identity': session.userId,
           },
           body: JSON.stringify({ text: commentText.trim() }),
+          signal: controller.signal,
         },
       );
+      if (controller.signal.aborted) return;
       if (response.status === 413 && await response.text() === 'Comment exceeds 4 KiB') {
         setCommentsError('Comment exceeds 4 KiB. Shorten it and try again.');
         return;
@@ -1276,21 +1369,26 @@ export function App() {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const value: unknown = await response.json();
       if (!isBoardComment(value)) throw new Error('Invalid comment acknowledgement');
-      setComments((current) => [...current, value].sort((a, b) =>
-        a.created_at - b.created_at || a.id.localeCompare(b.id)));
-      setCommentText('');
+      if (controller.signal.aborted) return;
+      setComments((current) => mergeComments(current, [value]));
+      setCommentText((current) => current === commentText ? '' : current);
     } catch (cause) {
+      if (controller.signal.aborted) return;
       console.error('Unable to save comment', cause);
       setCommentsError('Could not confirm the comment. Refresh the thread before retrying.');
     } finally {
-      setCommentsBusy(false);
+      if (commentRequest.current === controller) {
+        commentRequest.current = null;
+        if (!controller.signal.aborted) setCommentsBusy(false);
+      }
     }
   }
 
   async function refreshNotifications() {
     if (!session) return;
     try {
-      setNotifications(await fetchNotifications(session));
+      const incoming = await fetchNotifications(session);
+      setNotifications((current) => keepReadNotifications(current, incoming));
       setNotificationsError('');
     } catch (cause) {
       console.error('Unable to refresh notifications', cause);
@@ -1313,8 +1411,9 @@ export function App() {
         item.id === notification.id ? { ...item, read_at: Date.now() } : item));
       if (openThread) {
         if (objects.some((object) => object.id === notification.object_id)) {
-          if (selectedConfirmedId === notification.object_id) await refreshComments();
-          else setSelectedId(notification.object_id);
+          setDrawer('comments');
+          setSelectedId(notification.object_id);
+          setCommentRefresh((current) => current + 1);
         } else {
           setError('The mentioned object is currently hidden or deleted.');
         }
@@ -1329,17 +1428,30 @@ export function App() {
   const visibleObjects = applyPendingObjects(objects, pending).map((object) =>
     dragPreview?.id === object.id ? { ...object, ...dragPreview.patch } : object);
   const objectsById = new Map(visibleObjects.map((object) => [object.id, object]));
+  const commentsByObject = new Map<string, BoardComment[]>();
+  for (const comment of comments) {
+    const thread = commentsByObject.get(comment.object_id);
+    if (thread) thread.push(comment);
+    else commentsByObject.set(comment.object_id, [comment]);
+  }
+  const directed = new Set(visibleObjects.flatMap(({ startId, endId }) => startId && endId ? [`${startId}:${endId}`] : []));
+  const connectorBend = ({ startId, endId }: BoardObject) =>
+    startId && endId && directed.has(`${endId}:${startId}`) ? 24 : 0;
   const selectedObject = visibleObjects.find((object) => object.id === selectedId);
   const selectedGeometry = selectedObject;
   const canEditObjects = session?.role === 'owner' || session?.role === 'editor';
-  const width = Math.max(size.width - 320, 320);
-  const height = Math.max(size.height - 76, 320);
+  const { width, height } = size;
+  const evaluation = session?.userId.startsWith('token:');
+  const showAll = evaluation && drawer === 'comments';
+  const boardName = session?.name || (session ? 'Live board' : 'Boards');
+  const unread = notifications.filter((item) => item.read_at === undefined);
+  const rejectedChanges = pending.filter((change) => rejectedPending.current.has(change.id));
   const layerOrder = (object: BoardObject) => object.type === 'frame' ? 0 : object.type === 'connector' ? 1 : 2;
   const canvasObjects = objectsInViewport(visibleObjects, viewport, width, height)
     .sort((a, b) => layerOrder(a) - layerOrder(b));
   const editingObject = textDraft ? objectsById.get(textDraft.id) : undefined;
-  const editingPoints = editingObject?.type === 'connector' ? connectorPoints(editingObject, objectsById) : undefined;
-  const editingLine = editingPoints ? arrowLayout(editingPoints) : undefined;
+  const editingLine = editingObject?.type === 'connector'
+    ? arrowLayout(connectorPoints(editingObject, objectsById), connectorBend(editingObject)) : undefined;
   const unsavedText = !!objectText.trim() || !!(textDraft && textDraft.text !== textDraft.base) || textDirty.current;
   function startConnection(object: BoardObject) {
     if (connectorStart) return;
@@ -1386,6 +1498,22 @@ export function App() {
       };
     });
   }
+  function fitBounds(left: number, top: number, right: number, bottom: number) {
+    const scale = Math.max(0.1, Math.min(1, (width - 120) / Math.max(1, right - left),
+      (height - 170) / Math.max(1, bottom - top)));
+    setViewport({ scale, x: (width - (left + right) * scale) / 2, y: (height - (top + bottom) * scale) / 2 });
+  }
+  function fitBoard() {
+    if (!visibleObjects.length) { setViewport({ x: 0, y: 0, scale: 1 }); return; }
+    const bounds = visibleObjects.flatMap((object) => object.type === 'connector'
+      ? [connectorPoints(object, objectsById)]
+      : [[object.x, object.y, object.x + object.w, object.y + object.h]]);
+    const left = Math.min(...bounds.map(([x1, , x2]) => Math.min(x1, x2)));
+    const right = Math.max(...bounds.map(([x1, , x2]) => Math.max(x1, x2)));
+    const top = Math.min(...bounds.map(([, y1, , y2]) => Math.min(y1, y2)));
+    const bottom = Math.max(...bounds.map(([, y1, , y2]) => Math.max(y1, y2)));
+    fitBounds(left, top, right, bottom);
+  }
   function sendPresence(message: object) {
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
@@ -1397,50 +1525,60 @@ export function App() {
     }
   }
 
-  return (
-    <main className="app">
-      <aside className="sidebar">
-        <div className="brand"><span className="mark">M</span><div><strong>Mirro</strong><small>Collaborative whiteboard</small></div></div>
-        <div className="section-label">{session ? 'BOARD' : 'GET STARTED'}</div>
-        {!session ? (
-          <>
-            <IdentityPanel onOpen={openAccountBoard} />
-            <details>
-              <summary>Evaluation access</summary>
-              <form onSubmit={openBoard} className="form">
-                <h2>Open evaluation board</h2>
-                <p>Use a board ID and token from an evaluation session.</p>
-                <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
-                <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
-                <button type="submit">Open board</button>
-              </form>
-            </details>
-          </>
-        ) : (
-          <>
-            <h1>Live board</h1>
-            <p className="meta">{session.role} access</p>
-            <button type="button" onClick={closeBoard} disabled={historyBusy || !!pendingGeometry || lifecycleBusy}>Close board</button>
-            {session.role === 'owner' && <details><summary>Share board</summary><SharePanel board={session.board} /></details>}
+  const drawerTitle = {
+    comments: 'Comments', outline: 'Outline', ai: 'AI facilitator',
+    history: 'Version history', notifications: 'Notifications',
+  };
+  function toggleDrawer(panel: Drawer) {
+    setDrawer((current) => current === panel ? null : panel);
+    if (panel === 'comments' && drawer !== panel) setCommentRefresh((current) => current + 1);
+  }
+  const commentThreads = (
+    <section className="comments" aria-label="Object comments">
+      <ul className="comment-list">
+        {[...commentsByObject].map(([id, thread]) => {
+          const object = objectsById.get(id);
+          const name = object ? object.text || `Untitled ${object.type}` : 'Original object unavailable';
+          return <li key={id} className={selectedId === id ? 'thread focused' : 'thread'}>
+            <button type="button" className="thread-head" disabled={!object} aria-pressed={selectedId === id}
+              onClick={() => setSelectedId(id)}>
+              <span className="comment-pin"><MessageSquare size={13} /></span>{name}<ChevronRight size={14} />
+            </button>
+            {thread.map((comment) => <div className="thread-content" key={comment.id}>
+              <div className="author"><span className="avatar purple">{comment.author_role[0].toUpperCase()}</span>
+                <strong>{comment.author_role}<small>{new Date(comment.created_at).toLocaleString()}</small></strong></div>
+              <p>{comment.text}</p>
+            </div>)}
+          </li>;
+        })}
+      </ul>
+      {!comments.length && !commentLoadError && <p className="muted">No comments yet.</p>}
+      {session?.role === 'viewer' && <p>Viewer access is read only.</p>}
+      {commentLoadError && <p className="error" role="alert">{commentLoadError}{' '}
+        <button type="button" className="text-button" disabled={status !== 'Connected'}
+          onClick={() => setCommentRefresh((current) => current + 1)}>Refresh comments</button>
+      </p>}
+    </section>
+  );
+  const review = session && (
+    <aside className="review" hidden={!drawer} aria-label={drawer ? `${drawerTitle[drawer]} panel` : undefined}>
+      {drawer && <div className="panel-title">
+        <div>
+          <h2>{drawerTitle[drawer]}</h2>
+          {drawer === 'comments' && <p>Discussion on this board</p>}
+        </div>
+        <button type="button" className="icon" aria-label={`Close ${drawerTitle[drawer].toLowerCase()}`} onClick={() => setDrawer(null)}><X size={17} /></button>
+      </div>}
+      {drawer === 'comments' && <div className="tabs"><span className="tab-active">All comments <b>{comments.length}</b></span></div>}
+      <div className="thread-list">
+          {drawer === 'comments' && commentThreads}
+          {showAll && <>
             {sessionSaved && serviceWorkerReady && cacheReady && localReady && <p>Offline ready</p>}
-            {(session.role === 'owner' || session.role === 'editor') && (
-              <>
-                {localReady && <p role="status">{pending.length
-                  ? `${pending.length} ${pending.length === 1 ? 'change' : 'changes'} saved locally`
-                  : unsavedText ? 'Text in input is not saved' : 'All changes saved'}</p>}
-                {localReady && pending.length > 0 && unsavedText && <p>Text in input is not saved</p>}
-                {pending.some((change) => change.sent) && <p>Waiting for board confirmation</p>}
-                {pending.filter((change) => rejectedPending.current.has(change.id)).map((change) => (
-                  <div key={change.id}>
-                    <p>{rejectedPending.current.get(change.id)}</p>
-                    <button type="button" onClick={() => discardPending(change.id)}>Discard saved change</button>
-                  </div>
-                ))}
-              </>
-            )}
             {canEditObjects && status === 'Offline' && (
               <p className="edit-warning">Move and resize changes are saved on this device until reconnect.</p>
             )}
+          </>}
+          {(drawer === 'outline' || showAll) && <>
             <h2>Board objects <span>{visibleObjects.length}</span></h2>
             <ul className="object-list">
               {visibleObjects.map((object) => (
@@ -1454,11 +1592,12 @@ export function App() {
                 </li>
               ))}
             </ul>
+          </>}
+          {(drawer === 'notifications' || showAll) && (
             <section className="notifications" aria-label="Notifications">
-              <h2>Unread notifications <span>{notifications.filter((item) =>
-                item.read_at === undefined).length}</span></h2>
+              <h2>Unread notifications <span>{unread.length}</span></h2>
               <ul className="notification-list">
-                {notifications.filter((item) => item.read_at === undefined).map((notification) => (
+                {unread.map((notification) => (
                   <li key={notification.id}>
                     <p>{notification.actor_role} mentioned you on an object.</p>
                     <div className="notification-actions">
@@ -1472,12 +1611,13 @@ export function App() {
                   </li>
                 ))}
               </ul>
-              {!notifications.some((item) => item.read_at === undefined) && <p>No unread notifications.</p>}
+              {!unread.length && <p>No unread notifications.</p>}
               <button type="button" onClick={() => void refreshNotifications()}
                 disabled={status !== 'Connected'}>Refresh notifications</button>
               {notificationsError && <p className="error" aria-live="polite">{notificationsError}</p>}
             </section>
-            {selectedObject && selectedGeometry && (
+          )}
+            {(drawer === 'outline' || showAll) && selectedObject && selectedGeometry && (
               <section className="selection" aria-label="Selected object">
                 <p role="status">
                   <span>Selected: {selectedObject.text || `Untitled ${selectedObject.type}`}</span>
@@ -1504,6 +1644,17 @@ export function App() {
                       }} />
                     </label>
                     <button type="submit" disabled={!!pendingGeometry || status !== 'Connected'}>Save text</button>
+                    {selectedObject.type === 'rect' && <label>Card type
+                      <select value={selectedObject.architectureKind ?? ''} disabled={!!pendingGeometry || status !== 'Connected'}
+                        onChange={(event) => void commitObjectPatch(selectedObject.id, {
+                          architectureKind: architectureKinds.find((kind) => kind === event.target.value) ?? null,
+                        })}>
+                        <option value="">Rectangle</option>
+                        {architectureKinds.map((kind) => <option key={kind} value={kind}>
+                          {kind[0].toUpperCase() + kind.slice(1)}
+                        </option>)}
+                      </select>
+                    </label>}
                     <label>Parent frame
                       <select value={selectedObject.frameId ?? ''}
                         disabled={!!pendingGeometry || status !== 'Connected'}
@@ -1551,59 +1702,14 @@ export function App() {
                 )}
               </section>
             )}
-            {selectedObject && savedIds.has(selectedObject.id) && (
-              <section className="comments" aria-label="Object comments">
-                <h2>Object comments <span>{comments.length}</span></h2>
-                <ul className="comment-list">
-                  {comments.map((comment) => (
-                    <li key={comment.id}>
-                      <p>{comment.text}</p>
-                      <small>{comment.author_role} · {comment.author_id.slice(-8)}</small>
-                    </li>
-                  ))}
-                </ul>
-                {!comments.length && !commentsBusy && <p>No comments yet.</p>}
-                {session.role !== 'viewer' ? (
-                  <form className="form" onSubmit={addComment}>
-                    <div className="mention-targets" aria-label="Mention board members">
-                      {members.filter((member) => member.id !== session.userId).map((member) => (
-                        <button
-                          key={member.id}
-                          type="button"
-                          title={member.id}
-                          onClick={() => setCommentText((current) =>
-                            `${current}${current && !current.endsWith(' ') ? ' ' : ''}@${member.id} `)}
-                        >Mention {member.role} · {memberSuffix(member.id, members)}</button>
-                      ))}
-                    </div>
-                    <label>
-                      Comment
-                      <input
-                        value={commentText}
-                        onChange={(event) => setCommentText(event.target.value)}
-                        maxLength={maxCommentBytes}
-                        required
-                      />
-                    </label>
-                    <button type="submit" disabled={commentsBusy || status !== 'Connected' || !commentText.trim()}>
-                      Add comment
-                    </button>
-                  </form>
-                ) : <p>Viewer access is read only.</p>}
-                <button type="button" disabled={commentsBusy || status !== 'Connected'} onClick={() => void refreshComments()}>
-                  Refresh comments
-                </button>
-                {commentsError && <p className="error" aria-live="polite">{commentsError}</p>}
-              </section>
-            )}
-            <AiPanel
+            <div hidden={drawer !== 'ai'}><AiPanel
               key={`${session.board}:${session.userId}`}
               board={session.board}
               userId={session.userId}
               objects={objects}
               canEdit={!!canEditObjects}
-            />
-            <section aria-label="Version history">
+            /></div>
+            {(drawer === 'history' || showAll) && <section aria-label="Version history">
               <h2>Version history</h2>
               <p>Restoring changes the board for everyone. Offline edits may appear after reconnect.</p>
               {(session.role === 'owner' || session.role === 'editor') && (
@@ -1635,8 +1741,8 @@ export function App() {
               ))}
               <button type="button" disabled={status !== 'Connected' || historyBusy} onClick={() => void refreshHistory()}>Refresh history</button>
               {historyError && <p className="error" aria-live="polite">{historyError}</p>}
-            </section>
-            {canEditObjects && (
+            </section>}
+            {canEditObjects && (drawer === 'outline' || showAll) && (
               <form onSubmit={addObject} className="form">
                 <h2>Add using a form</h2>
                 <label>Object type<select value={objectType} onChange={(event) => {
@@ -1649,58 +1755,119 @@ export function App() {
                 <button type="submit" disabled={!localReady}>Add {objectType}</button>
               </form>
             )}
-          </>
-        )}
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="connection" role="status"><span className={status === 'Connected' ? 'dot active' : 'dot'} />{status}</div>
-      </aside>
-      <section className="workspace" aria-label="Whiteboard">
-        <header>
-          <div><strong>{session ? 'Your shared canvas' : 'A little space for big ideas'}</strong><small>{session ? 'Updates appear live' : 'Connect an evaluation board to begin'}</small></div>
+      </div>
+      {drawer === 'comments' && session.role !== 'viewer' && (
+        <form className="composer" onSubmit={addComment}>
+          {commentsError && <p className="error" role="alert">{commentsError}</p>}
+          {selectedConfirmedId && members.some((member) => member.id !== session.userId) && (
+            <details className="comment-mentions"><summary>Mention someone</summary>
+              <div className="mention-targets">
+                {members.filter((member) => member.id !== session.userId).map((member) => (
+                  <button key={member.id} type="button" className="action"
+                    onClick={() => setCommentText((current) =>
+                      `${current}${current && !current.endsWith(' ') ? ' ' : ''}@${member.id} `)}
+                  >Mention {member.role} · {memberSuffix(member.id, members)}</button>
+                ))}
+              </div>
+            </details>
+          )}
+          <div className="comment-input">
+            <textarea aria-label="Comment" title={selectedObject?.text || undefined}
+              placeholder={selectedConfirmedId ? 'Write a comment…' : 'Select an object to comment'}
+              value={commentText} disabled={!selectedConfirmedId}
+              onChange={(event) => setCommentText(event.target.value)} maxLength={maxCommentBytes} required />
+            <button type="submit" className="primary" aria-label="Send comment" title="Send comment"
+              disabled={!selectedConfirmedId || commentsBusy || status !== 'Connected' || !commentText.trim()}><Send size={15} /></button>
+          </div>
+        </form>
+      )}
+    </aside>
+  );
+
+  return (
+    <main className="ab mirro">
+      <header className="global">
+        <div className="brand"><span><Layers size={19} /></span>Architecture Board</div>
+        <div className="global-actions">
+          <span className="prototype">PROTOTYPE</span>
+          {session && <button type="button" className="icon" aria-label="Notifications" title="Notifications"
+            onClick={() => toggleDrawer('notifications')}><Bell size={17} />{unread.length > 0 && <b>{unread.length}</b>}</button>}
+          <div ref={setAccountTrigger} />
+        </div>
+      </header>
+      <div className="workspace">
+        <aside className="sidebar" hidden={!sidebar}>
+          <IdentityPanel activeBoard={session?.board} activeRole={session?.role} onOpen={openAccountBoard}
+            onSignOut={closeBoard} accountTrigger={accountTrigger} footer={<>
+              {session && <>
+                <button type="button" onClick={() => setDialog('members')}><Boxes size={16} /> Workspace members</button>
+                <button type="button" onClick={closeBoard}
+                  disabled={historyBusy || !!pendingGeometry || lifecycleBusy}><X size={16} /> Close board</button>
+              </>}
+              <button type="button" onClick={() => setDialog('help')}><CircleHelp size={16} /> Help &amp; shortcuts</button>
+            </>} />
+          {!session && <details>
+            <summary>Evaluation access</summary>
+            <form onSubmit={openBoard} className="form">
+              <h2>Open evaluation board</h2>
+              <p>Use a board ID and token from an evaluation session.</p>
+              <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
+              <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
+              <button type="submit" className="primary">Open board</button>
+            </form>
+          </details>}
+        </aside>
+      <section className="editor" aria-label="Whiteboard">
+        <header className="editor-top">
+          <button type="button" className="icon" aria-label={sidebar ? 'Collapse sidebar' : 'Expand sidebar'}
+            onClick={() => setSidebar(!sidebar)}><PanelLeftClose size={17} /></button>
+          <div className="crumb"><span>Boards</span><ChevronRight size={13} /><strong>{boardName}</strong></div>
           {session ? (
-            <div className="viewport-controls">
-              <button type="button" aria-label="Undo" onClick={() => void undo()}
-                disabled={!canEditObjects || !undoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}>↶</button>
-              <button type="button" aria-label="Redo" onClick={() => void redo()}
-                disabled={!canEditObjects || !redoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}>↷</button>
-              {canEditObjects && <button type="button" aria-label="Delete selected object" title="Delete selected object"
-                disabled={!selectedObject || !savedIds.has(selectedObject.id) || !!pending.length ||
-                  !!pendingGeometry || lifecycleBusy || !!textDraft}
-                onClick={() => void deleteSelected()}>Delete</button>}
-              <button type="button" aria-label="Zoom out" onClick={() => zoom(0.8, { x: width / 2, y: height / 2 })}>-</button>
-              <output aria-label="Zoom level">{Math.round(viewport.scale * 100)}%</output>
-              <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25, { x: width / 2, y: height / 2 })}>+</button>
+            <div className="editor-actions">
+              <span className="status">{canEditObjects && status === 'Connected' && localReady && !pending.length &&
+                !unsavedText && !pendingGeometry && !lifecycleBusy ? <><Check size={14} /> Saved</> : `${session.role} access`}</span>
+              <button type="button" className={drawer === 'comments' ? 'action on' : 'action'}
+                aria-pressed={drawer === 'comments'} onClick={() => toggleDrawer('comments')}>
+                <MessageSquare size={16} /> <span>Comments</span>{comments.length > 0 && <b>{comments.length}</b>}
+              </button>
+              <button type="button" className={drawer === 'ai' ? 'icon chosen' : 'icon'} aria-label="AI facilitator"
+                title="AI facilitator" aria-pressed={drawer === 'ai'} onClick={() => toggleDrawer('ai')}><Sparkles size={16} /></button>
+              {session.role === 'owner' && <button type="button" className="primary" onClick={() => setDialog('share')}>
+                <Share2 size={15} /> Share
+              </button>}
             </div>
-          ) : <span className="badge">EARLY PREVIEW</span>}
+          ) : null}
         </header>
+        <div className="body">
+        <div className="canvas" ref={canvasRef}>
         {session ? (
           <>
+          <div className="canvas-caption">
+            <span>01 / SYSTEM ARCHITECTURE</span>
+            <h1>{boardName}</h1>
+            <p>{tool === 'connector'
+              ? connectorStart ? 'Choose the shape the arrow points to.' : 'Choose the shape the arrow starts from.'
+              : tool === 'select' || tool === 'pan' ? 'Architecture diagram' : 'Click the canvas to place an object.'}</p>
+          </div>
           {canEditObjects && (
-            <div className="canvas-toolbar" role="toolbar" aria-label="Canvas tools">
-              {([
-                ['select', 'Select', '↖'],
-                ['sticky', 'Sticky note', '▧'],
-                ['rect', 'Rectangle', '▭'],
-                ['ellipse', 'Ellipse', '◯'],
-                ['text', 'Text', 'T'],
-                ['connector', 'Arrow', '↗'],
-                ['frame', 'Frame', '▣'],
-              ] as const).map(([value, label, icon]) => (
+            <div className="rail" role="toolbar" aria-label="Canvas tools">
+              {canvasTools.map(([value, label, Icon]) => (
                 <button key={value} type="button" aria-label={label} title={label}
+                  className={tool === value ? 'chosen' : ''}
                   aria-pressed={tool === value} disabled={!localReady || lifecycleBusy}
                   onClick={() => { setTool(value); setConnectorStart(null); setError(''); }}>
-                  <span aria-hidden="true">{icon}</span><small>{label}</small>
+                  <Icon size={18} />
                 </button>
               ))}
+              <hr />
+              <button type="button" aria-label="Undo" title="Undo" onClick={() => void undo()}
+                disabled={!undoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}><Undo2 size={17} /></button>
+              <button type="button" aria-label="Redo" title="Redo" onClick={() => void redo()}
+                disabled={!redoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}><Redo2 size={17} /></button>
+              {selectedObject && <button type="button" aria-label="Delete selected object" title="Delete selected object"
+                disabled={!savedIds.has(selectedObject.id) || !!pending.length || !!pendingGeometry || lifecycleBusy || !!textDraft}
+                onClick={() => void deleteSelected()}><Trash2 size={17} /></button>}
             </div>
-          )}
-          {canEditObjects && (
-            <p className="canvas-hint" role="status">
-              {tool === 'connector'
-                ? connectorStart ? 'Choose the shape the arrow points to.' : 'Choose the shape the arrow starts from.'
-                : tool === 'select' ? 'Double-click an object to edit its text.'
-                  : 'Click the canvas to place an object.'}
-            </p>
           )}
           <Stage
             width={width}
@@ -1709,20 +1876,22 @@ export function App() {
             y={viewport.y}
             scaleX={viewport.scale}
             scaleY={viewport.scale}
-            draggable={!interacting && tool === 'select'}
-            onMouseDown={(event) => {
+            draggable={!interacting && (tool === 'select' || tool === 'pan')}
+            onPointerDown={(event) => {
               const stage = event.target.getStage();
               if (!stage || event.target !== stage) return;
               if (tool === 'select') {
                 setSelectedId(null);
-              } else if (tool !== 'connector' && canEditObjects) {
+              } else if (tool !== 'connector' && tool !== 'pan' && canEditObjects) {
                 const point = stage.getPointerPosition();
                 if (!point) return;
-                const w = tool === 'text' ? 200 : tool === 'frame' ? 400 : 200;
-                const h = tool === 'text' ? 60 : tool === 'frame' ? 240 : 120;
+                const architectureKind = tool === 'database' ? 'database' : tool === 'rect' ? 'service' : undefined;
+                const w = architectureKind ? 140 : tool === 'frame' ? 400 : 200;
+                const h = architectureKind ? 76 : tool === 'text' ? 60 : tool === 'frame' ? 240 : 120;
                 const id = createObject({
-                  type: tool, x: (point.x - stage.x()) / stage.scaleX() - w / 2,
-                  y: (point.y - stage.y()) / stage.scaleY() - h / 2, w, h, text: '',
+                  type: tool === 'database' ? 'rect' : tool,
+                  x: (point.x - stage.x()) / stage.scaleX() - w / 2,
+                  y: (point.y - stage.y()) / stage.scaleY() - h / 2, w, h, text: '', architectureKind,
                 });
                 if (id) { setSelectedId(id); setTool('select'); }
               }
@@ -1763,6 +1932,7 @@ export function App() {
                     selected={tool === 'connector' ? connectorStart === object.id : selectedId === object.id}
                     editable={!!canEditObjects && confirmed && tool === 'select' && !lifecycleBusy}
                     connecting={tool === 'connector' && !!canEditObjects}
+                    bend={connectorBend(object)}
                     onSelect={() => { if (tool === 'select') setSelectedId(object.id); }}
                     onConnectionStart={() => startConnection(object)}
                     onConnectionEnd={() => finishConnection(object)}
@@ -1781,11 +1951,24 @@ export function App() {
               })}
             </Layer>
           </Stage>
+          {canvasObjects.map((object) => {
+            const count = commentsByObject.get(object.id)?.length;
+            if (!count) return null;
+            const line = object.type === 'connector'
+              ? arrowLayout(connectorPoints(object, objectsById), connectorBend(object)) : null;
+            return <button type="button" key={object.id} className={`comment-pin canvas-pin${selectedId === object.id ? ' focused' : ''}`}
+              aria-label={`View ${count} ${count === 1 ? 'comment' : 'comments'} on ${object.text || `Untitled ${object.type}`}`}
+              style={{ left: viewport.x + (line ? line.labelX + 60 : object.x + object.w) * viewport.scale,
+                top: viewport.y + (line ? line.labelY : object.y) * viewport.scale }}
+              onClick={() => { setSelectedId(object.id); setDrawer('comments'); }}>
+              <MessageSquare size={13} />
+            </button>;
+          })}
           {textDraft && editingObject && (
             <form className="canvas-editor" aria-label="Edit canvas text"
               style={{
                 left: viewport.x + (editingLine ? editingLine.labelX : editingObject.x) * viewport.scale,
-                top: 76 + viewport.y + (editingLine ? editingLine.labelY : editingObject.y) * viewport.scale,
+                top: viewport.y + (editingLine ? editingLine.labelY : editingObject.y) * viewport.scale,
               }}
               onSubmit={(event) => {
                 event.preventDefault();
@@ -1811,18 +1994,79 @@ export function App() {
             This object is no longer available. Your text draft is: {textDraft.text}
             <button type="button" onClick={() => setTextDraft(null)}>Dismiss</button>
           </p>}
+          {!visibleObjects.length && tool === 'select' && <div className="empty">
+            <Frame size={27} />
+            <h2>Start with a shape</h2>
+            <p>Map out how your system fits together.</p>
+            {canEditObjects && <div className="row">
+              <button className="primary" type="button" disabled={!localReady}
+                onClick={() => setTool('rect')}>Add a shape</button>
+              <button className="action" type="button" disabled={!localReady} onClick={addApiExample}>Use API example</button>
+            </div>}
+          </div>}
+          <div className="legend-mini"><span><i /> Sync request</span></div>
+          <div className="zoom">
+            <button type="button" className="icon" aria-label="Zoom out" onClick={() => zoom(0.8, { x: width / 2, y: height / 2 })}><Minus size={17} /></button>
+            <output aria-label="Zoom level">{Math.round(viewport.scale * 100)}%</output>
+            <button type="button" className="icon" aria-label="Zoom in" onClick={() => zoom(1.25, { x: width / 2, y: height / 2 })}><Plus size={17} /></button>
+            <button type="button" className="icon" aria-label="Fit to board" onClick={fitBoard}><Maximize size={17} /></button>
+            <button type="button" className={drawer === 'outline' ? 'icon chosen' : 'icon'} aria-label="Outline"
+              aria-pressed={drawer === 'outline'} onClick={() => toggleDrawer('outline')}><List size={17} /></button>
+          </div>
           </>
-        ) : <div className="empty"><div className="empty-icon">✦</div><h2>Make room to think.</h2><p>Your board will appear here once connected.</p></div>}
+        ) : <div className="empty"><Frame size={27} /><h2>No board open</h2><p>Choose or create a board to get started.</p></div>}
         {Object.entries(cursors).map(([id, cursor]) => (
           <div
             key={id}
             className="remote-cursor"
             role="img"
             aria-label={`${cursor.name} cursor`}
-            style={{ left: viewport.x + cursor.x * viewport.scale, top: 76 + viewport.y + cursor.y * viewport.scale }}
+            style={{ left: viewport.x + cursor.x * viewport.scale, top: viewport.y + cursor.y * viewport.scale }}
           >&gt; <span>{cursor.name}</span></div>
         ))}
+        {error && <p className="error board-error" role="alert">{error}</p>}
+        </div>
+        {review}
+        </div>
+        <footer>
+          <div className="connection" role="status"><span className={status === 'Connected' ? 'dot active' : 'dot'} />{status}</div>
+          {session && <div className="board-status">
+            {canEditObjects && localReady && <span role="status">{pending.length
+              ? `${pending.length} ${pending.length === 1 ? 'change' : 'changes'} saved locally`
+              : unsavedText ? 'Text in input is not saved' : 'All changes saved'}</span>}
+            {pending.length > 0 && unsavedText && <span>Text in input is not saved</span>}
+            {pending.some((change) => change.sent) && <span>Waiting for board confirmation</span>}
+            {!evaluation && sessionSaved && serviceWorkerReady && cacheReady && localReady && <span>Offline ready</span>}
+            <button type="button" className="text-button" onClick={() => toggleDrawer('history')}>History</button>
+          </div>}
+        </footer>
+        {rejectedChanges.length > 0 && <section className="pending-recovery" aria-label="Rejected local changes">
+          {rejectedChanges.map((change) => <div className="row" key={change.id}>
+            <p>{rejectedPending.current.get(change.id)}</p>
+            <button type="button" className="action" onClick={() => discardPending(change.id)}>Discard saved change</button>
+          </div>)}
+        </section>}
       </section>
+      </div>
+      {dialog && <dialog ref={dialogRef} onClose={() => setDialog(null)} aria-labelledby="board-dialog-title">
+        <div className="panel-title"><h2 id="board-dialog-title">{dialog === 'share' ? 'Share board'
+          : dialog === 'members' ? 'Workspace members' : 'Help & shortcuts'}</h2>
+          <button type="button" className="icon" aria-label="Close dialog" onClick={() => dialogRef.current?.close()}><X size={17} /></button>
+        </div>
+        <div className="dialog-body">
+          {dialog === 'share' && session?.role === 'owner' && <SharePanel board={session.board} />}
+          {dialog === 'help' && <section>
+            <p>Double-click a shape or connection to edit its label. Choose Connect, then select the start and end shapes.</p>
+            <p>Undo: Ctrl/⌘+Z. Redo: Ctrl/⌘+Shift+Z. Delete: Delete or Backspace.</p>
+          </section>}
+          {dialog === 'members' && <>
+            <p>Members with access to this board.</p>
+            {members.length ? <div className="member-list">{members.map((member) => <div key={member.id} className="member">
+              <span>{member.id === session?.userId ? 'You' : memberSuffix(member.id, members)}</span><strong>{member.role}</strong>
+            </div>)}</div> : <p>{notificationsError || 'No member information available.'}</p>}
+          </>}
+        </div>
+      </dialog>}
     </main>
   );
 }

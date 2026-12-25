@@ -7,14 +7,18 @@ object APIs, pan and zoom, online object selection, text editing, movement and
 resizing, connector attachments, frame membership, per-user undo and redo,
 cursors, and live updates from a per-board Yjs document. Existing-object
 geometry edits are saved locally while offline and replayed after reconnect.
-The canvas toolbar places objects directly, and arrows can be drawn or connected
-between shapes. Double-click an object or arrow to edit its label. Select an
+The Architecture Board toolbar adds shapes, service cards and database cards.
+Use **Connect** to attach a directional arrow to two shapes. An empty board
+can be populated with an editable **API example**. Double-click an object or
+arrow to edit its label. Select an
 object and press Delete (or use the Delete button) to remove it; attached
 arrows remain on the board with detached endpoints. Undo and redo cover
 creations, deletions, geometry, and text edits made during the current session.
 Text editing, deletion, and undo require a connection; queued creations and
 geometry changes must sync before deletion or undo.
-Object comments, member mentions, and in-app notifications are also supported.
+The Comments drawer shows all object comments on the board. Select an object
+to highlight its comments and enable the composer. A marker on each commented
+object opens its comments. Member mentions and in-app notifications are supported.
 Preview cursors and comments show evaluation roles rather than user names.
 Text edits based on the same earlier value merge when disjoint; overlapping
 edits are rejected with a visible conflict message so a collaborator's text is

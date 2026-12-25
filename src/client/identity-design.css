@@ -1,0 +1,32 @@
+.mirro .identity-panel{display:flex;flex:1;min-height:0;flex-direction:column;gap:12px}
+.mirro .identity-sr-only{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.mirro .identity-panel .identity-create-form{display:grid;gap:8px;padding:10px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.mirro .identity-panel .identity-create-form label{display:grid;gap:7px;color:var(--muted);font-size:11px;font-weight:650}
+.mirro .identity-panel .identity-create-form input{width:100%;border:1px solid var(--line);border-radius:6px;padding:8px;background:#fff;color:var(--ink);font-size:12px}
+.mirro .identity-panel .identity-create-form button{justify-content:center;border:1px solid var(--blue);border-radius:6px;background:var(--blue);color:#fff;padding:8px 10px;font-size:12px;font-weight:650}
+.mirro .identity-panel .side-label{margin-top:0}
+.mirro .identity-panel nav{min-height:0;overflow:auto}
+.mirro .identity-panel nav button{width:100%;min-width:0}
+.mirro .identity-panel nav button span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mirro .identity-panel nav button small{flex:none;color:inherit;font-size:9px;text-transform:uppercase}
+.mirro .identity-panel .side-bottom{position:relative;padding-top:8px}
+.mirro .identity-panel .side-profile{width:100%;text-align:left;background:transparent}
+.mirro .identity-panel .side-profile img.avatar{object-fit:cover}
+.mirro .identity-profile-copy{display:block;flex:1;min-width:0}
+.mirro .identity-profile-copy strong,.mirro .identity-profile-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.identity-account-menu{display:grid;gap:8px;padding:10px;border:1px solid #e0e6ef;border-radius:8px;background:#fff;box-shadow:0 8px 24px #17243818;color:#172438;font:14px Inter,system-ui,sans-serif}
+.identity-account-menu-portal{position:fixed;z-index:100;width:240px}
+.identity-top-account{padding:0;border:0;overflow:hidden}
+.identity-top-account img.avatar{display:block;width:100%;height:100%;object-fit:cover;border-radius:inherit}
+.identity-account-summary{display:grid;gap:2px;min-width:0}
+.identity-account-summary strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+.identity-account-summary small{color:#58677c;font-size:11px;text-transform:capitalize}
+.identity-account-menu button{display:flex;align-items:center;gap:8px;padding:8px;border:0;border-radius:6px;color:#172438;font:650 12px Inter,system-ui,sans-serif;background:#f7f9fc;cursor:pointer}
+.identity-account-menu button:disabled{opacity:.5;cursor:not-allowed}
+.mirro .identity-panel>.identity-account-menu:not(.identity-account-menu-portal){margin-top:-12px}
+.mirro .identity-signin{display:grid;justify-items:start;gap:12px;padding:12px 5px}
+.mirro .identity-signin h2{font-size:18px}
+.mirro .identity-signin p{color:var(--muted);font-size:12px;line-height:1.5}
+.mirro .identity-invite{display:grid;gap:8px;padding:10px;border:1px solid #eabf69;border-radius:8px;background:#fffdf7;font-size:12px}
+.mirro .identity-invite button{justify-self:start;border-radius:6px;background:var(--blue);color:#fff;padding:7px 9px;font-size:12px;font-weight:650}
+.mirro .identity-error{margin-top:0}

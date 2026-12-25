@@ -17,6 +17,8 @@ const completeJob = (id: string) => ({
 });
 
 async function openAiControls(page: Page) {
+  const drawer = page.getByRole('button', { name: 'AI facilitator', exact: true });
+  if (await drawer.getAttribute('aria-pressed') !== 'true') await drawer.click();
   const openAi = page.getByRole('button', { name: 'Open AI controls' });
   if (await openAi.isVisible()) await openAi.click();
 }

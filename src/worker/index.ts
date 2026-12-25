@@ -91,7 +91,7 @@ const evaluationQuotaUnavailable = {
 const updateKey = (index: number) => `update:${index.toString().padStart(3, '0')}`;
 const aiJobKey = (id: string) => `ai-job:${id}`;
 const aiFields = ['type', 'position', 'w', 'h', 'text'] as const;
-type AiField = typeof aiFields[number] | 'deleted';
+type AiField = typeof aiFields[number] | 'architectureKind' | 'deleted';
 const aiOutboxRetryMs = 30_000;
 const maxAiOutboxRetryMs = 15 * 60_000;
 const maxAiOutboxAttempts = 6;
@@ -133,6 +133,7 @@ function objectIntentInput(input: Record<string, unknown>, patch: boolean): stri
     const fields = [
       input.type, input.x, input.y, input.w, input.h, input.text,
       input.startId, input.endId, input.frameId,
+      ...(input.architectureKind === undefined ? [] : [input.architectureKind]),
     ];
     if (input.startPoint !== undefined || input.endPoint !== undefined) {
       fields.push(input.startPoint, input.endPoint);
@@ -152,6 +153,7 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   const text = new Y.Text();
   object.set('text', text);
   text.insert(0, input.text);
+  if (input.architectureKind) object.set('architectureKind', input.architectureKind);
   if (input.startId) object.set('startId', input.startId);
   if (input.endId) object.set('endId', input.endId);
   if (input.frameId) object.set('frameId', input.frameId);
@@ -236,7 +238,7 @@ function objectRevision(object: Y.Map<unknown>, field: AiField): number {
     throw new InvalidRevisionMetadata('Malformed board revision metadata');
   }
   for (const [key, value] of Object.entries(revisions)) {
-    if (![...aiFields, 'deleted'].includes(key as AiField) ||
+    if (![...aiFields, 'architectureKind', 'deleted'].includes(key as AiField) ||
       typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
       throw new InvalidRevisionMetadata('Malformed board revision metadata');
     }
@@ -275,9 +277,12 @@ function boardFingerprint(doc: Y.Doc, ids?: string[]): string {
   const objects = readObjects(doc).filter((object) => !selected || selected.has(object.id));
   const revisions = Object.fromEntries(objects.map((object) => {
     const stored = doc.getMap<Y.Map<unknown>>('objects').get(object.id);
-    return [object.id, stored ? Object.fromEntries(
+    if (!stored) return [object.id, {}];
+    const fields = Object.fromEntries(
       [...aiFields, 'deleted'].map((field) => [field, objectRevision(stored, field as AiField)]),
-    ) : {}];
+    );
+    const architectureKind = objectRevision(stored, 'architectureKind');
+    return [object.id, architectureKind ? { ...fields, architectureKind } : fields];
   }));
   return JSON.stringify([objects, revisions]);
 }
@@ -561,22 +566,20 @@ export class Board extends DurableObject<Env> {
     const commentMatch = url.pathname.match(
       /^\/objects\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\/comments$/,
     );
-    if (commentMatch && (request.method === 'GET' || request.method === 'POST')) {
-      if (request.method === 'GET') {
-        return this.serialize(async () => {
-          if (!await this.ctx.storage.get<Role>(identity)) {
-            return new Response('Unauthorized', { status: 401 });
-          }
-          if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
-            return new Response('Object not found', { status: 404 });
-          }
-          const comments = await this.listRecords<BoardComment>(`comment:${commentMatch[1]}:`);
-          return Response.json({
-            comments: comments.sort((a, b) =>
-              a.created_at - b.created_at || a.id.localeCompare(b.id)),
-          });
+    if ((commentMatch || url.pathname === '/comments') && request.method === 'GET') {
+      return this.serialize(async () => {
+        if (!await this.ctx.storage.get<Role>(identity)) return new Response('Unauthorized', { status: 401 });
+        const objectId = commentMatch?.[1];
+        if (objectId && !readObjects(this.doc).some((object) => object.id === objectId)) {
+          return new Response('Object not found', { status: 404 });
+        }
+        const comments = await this.listRecords<BoardComment>(objectId ? `comment:${objectId}:` : 'comment:');
+        return Response.json({
+          comments: comments.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)),
         });
-      }
+      });
+    }
+    if (commentMatch && request.method === 'POST') {
       if (role === 'viewer') return new Response('Forbidden', { status: 403 });
       let value: unknown;
       try {
@@ -1242,6 +1245,7 @@ export class Board extends DurableObject<Env> {
       if (!object) throw new Error('Created AI object disappeared');
       const revisions: Record<string, number> = {};
       for (const field of aiFields) revisions[field] = markObjectChanged(object, field);
+      revisions.architectureKind = markObjectChanged(object, 'architectureKind');
       revisions.deleted = objectRevision(object, 'deleted');
       changes.push({ kind: 'created', id, revisions });
     };
@@ -1351,6 +1355,7 @@ export class Board extends DurableObject<Env> {
         let untouched: boolean;
         try {
           untouched = aiFields.every((field) => objectRevision(object, field) === change.revisions[field]) &&
+            objectRevision(object, 'architectureKind') === (change.revisions.architectureKind ?? 0) &&
             objectRevision(object, 'deleted') === change.revisions.deleted;
         } catch (error) {
           if (!(error instanceof InvalidRevisionMetadata)) throw error;
@@ -1525,6 +1530,14 @@ export class Board extends DurableObject<Env> {
           if (target[field] === undefined) object.delete(field);
           else object.set(field, target[field]);
         }
+        if (target.architectureKind === undefined && object.has('architectureKind')) {
+          object.delete('architectureKind');
+          markObjectChanged(object, 'architectureKind');
+        } else if (target.architectureKind !== undefined &&
+          object.get('architectureKind') !== target.architectureKind) {
+          object.set('architectureKind', target.architectureKind);
+          markObjectChanged(object, 'architectureKind');
+        }
         for (const field of ['start_detached_by', 'end_detached_by', 'frame_detached_by']) object.delete(field);
       }
       for (const object of remaining.values()) addObject(candidate, object.id, object);
@@ -1547,7 +1560,8 @@ export class Board extends DurableObject<Env> {
     const current = visible.find((object) => object.id === id);
     if (deleted) {
       if (!current) return new Response('Object not found', { status: 404 });
-      const fields = ['id', 'type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId',
+      const fields = ['id', 'type', 'x', 'y', 'w', 'h', 'text', 'architectureKind',
+        'startId', 'endId', 'frameId',
         'startPoint', 'endPoint'] as const;
       if (!expected || typeof expected !== 'object' ||
         fields.some((field) => JSON.stringify(current[field] ?? null) !==
@@ -1637,7 +1651,8 @@ export class Board extends DurableObject<Env> {
       }
       fields = Object.keys(patchInput).filter((key) => key !== 'text_base');
       if (!fields.length || fields.some((key) =>
-        !['type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId'].includes(key))) {
+        !['type', 'x', 'y', 'w', 'h', 'text', 'architectureKind',
+          'startId', 'endId', 'frameId'].includes(key))) {
         return new Response('Invalid object', { status: 400 });
       }
     }
@@ -1708,6 +1723,10 @@ export class Board extends DurableObject<Env> {
       for (const field of ['startId', 'endId', 'frameId'] as const) {
         if (merged[field] === null) delete merged[field];
       }
+      if (merged.architectureKind === null) delete merged.architectureKind;
+      if (fields.includes('type') && merged.type !== 'rect' && !fields.includes('architectureKind')) {
+        delete merged.architectureKind;
+      }
       if (textBase !== undefined) {
         const mergedText = mergeTextEdit(textBase, current!.text, patchInput!.text as string);
         if (mergedText === null) return new Response('Conflicting text edit', { status: 409 });
@@ -1732,6 +1751,10 @@ export class Board extends DurableObject<Env> {
       if (fields.includes('type')) {
         object.set('type', input.type);
         markObjectChanged(object, 'type');
+        if (input.type !== 'rect' && object.has('architectureKind')) {
+          object.delete('architectureKind');
+          markObjectChanged(object, 'architectureKind');
+        }
         if (input.type !== 'connector') {
           for (const field of ['startPoint', 'endPoint', 'start_detached_by', 'end_detached_by']) object.delete(field);
         }
@@ -1758,6 +1781,11 @@ export class Board extends DurableObject<Env> {
           if (change.insert) text.insert(change.start, change.insert);
           markObjectChanged(object, 'text');
         }
+      }
+      if (fields.includes('architectureKind')) {
+        if (input.architectureKind === undefined) object.delete('architectureKind');
+        else object.set('architectureKind', input.architectureKind);
+        markObjectChanged(object, 'architectureKind');
       }
       for (const field of ['startId', 'endId', 'frameId'] as const) {
         if (!fields.includes(field)) continue;
@@ -2046,7 +2074,7 @@ export default {
         headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
       });
     }
-    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|auth|members(?:\/[a-f0-9-]{36})?|mention-members|invitations(?:\/[a-f0-9-]{36})?|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/(?:comments|restore))?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
+    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|auth|comments|members(?:\/[a-f0-9-]{36})?|mention-members|invitations(?:\/[a-f0-9-]{36})?|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/(?:comments|restore))?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
     if (match) {
       const id = boardId(env.BOARDS, match[1]);
       if (!id) return new Response('Not found', { status: 404 });

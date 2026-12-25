@@ -1,0 +1,10 @@
+{
+  "description": "A workspace for architects and engineers to diagram software systems, anchor feedback to components, and securely share boards for review.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}

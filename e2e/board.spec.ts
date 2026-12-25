@@ -23,7 +23,7 @@ test('create and connect a request diagram directly on the canvas', async ({ bro
   const bounds = await canvas.boundingBox();
   if (!bounds) throw new Error('Canvas is not visible');
   for (const [x, text] of [[260, 'Web app'], [620, 'API']] as const) {
-    await editor.getByRole('button', { name: 'Rectangle', exact: true }).click();
+    await editor.getByRole('button', { name: text === 'API' ? 'Database' : 'Service', exact: true }).click();
     await editor.mouse.click(bounds.x + x, bounds.y + 250);
     await expect(editor.getByRole('button', { name: 'Select Untitled rect' })).toBeVisible();
     await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
@@ -40,18 +40,18 @@ test('create and connect a request diagram directly on the canvas', async ({ bro
   await expect(editor.getByLabel('Canvas object text')).toHaveValue('Unsaved draft');
   await expect(editor.getByRole('alert')).toContainText('Save or cancel the current text edit first.');
   await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await editor.getByRole('button', { name: 'Arrow', exact: true }).click();
+  await editor.getByRole('button', { name: 'Connect', exact: true }).click();
   await editor.mouse.click(bounds.x + 260, bounds.y + 250);
   await expect(editor.getByText('Choose the shape the arrow points to.')).toBeVisible();
   await editor.mouse.click(bounds.x + 620, bounds.y + 250);
   await expect(viewer.getByRole('button', { name: 'Select Untitled connector' })).toBeVisible();
   await expect(editor.getByRole('button', { name: 'Delete selected object' })).toBeEnabled();
-  await editor.mouse.dblclick(bounds.x + 440, bounds.y + 268);
+  await editor.mouse.dblclick(bounds.x + 440, bounds.y + 250);
   await expect(editor.getByLabel('Canvas object text')).toBeVisible({ timeout: 5000 });
   await editor.getByLabel('Canvas object text').fill('POST /api/login');
   await editor.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(viewer.getByRole('button', { name: 'Select POST /api/login' })).toBeVisible();
-  await editor.getByRole('button', { name: 'Arrow', exact: true }).click();
+  await editor.getByRole('button', { name: 'Connect', exact: true }).click();
   await editor.mouse.move(bounds.x + 620, bounds.y + 250);
   await editor.mouse.down();
   await editor.mouse.move(bounds.x + 260, bounds.y + 250, { steps: 8 });
@@ -69,6 +69,8 @@ test('create and connect a request diagram directly on the canvas', async ({ bro
   const { objects } = await list.json<{ objects: { id: string; text: string; startId?: string; endId?: string }[] }>();
   const web = objects.find((object) => object.text === 'Web app');
   const api = objects.find((object) => object.text === 'API');
+  expect(web).toMatchObject({ architectureKind: 'service', w: 140, h: 76 });
+  expect(api).toMatchObject({ architectureKind: 'database', w: 140, h: 76 });
   expect(objects.find((object) => object.text === 'POST /api/login'))
     .toMatchObject({ startId: web?.id, endId: api?.id });
   expect(objects.find((object) => object.text === '200 OK'))
@@ -86,12 +88,12 @@ test('create and connect a request diagram directly on the canvas', async ({ bro
   await editor.mouse.down();
   await editor.mouse.move(bounds.x + 300, bounds.y + 330, { steps: 8 });
   await editor.mouse.up();
-  await expect.poll(async () => (await getWeb())?.x).toBe(200);
+  await expect.poll(async () => (await getWeb())?.x).toBe(230);
   await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Undo', exact: true }).click();
-  await expect.poll(async () => (await getWeb())?.x).toBe(160);
+  await expect.poll(async () => (await getWeb())?.x).toBe(190);
   await editor.getByRole('button', { name: 'Redo', exact: true }).click();
-  await expect.poll(async () => (await getWeb())?.x).toBe(200);
+  await expect.poll(async () => (await getWeb())?.x).toBe(230);
   await editor.getByRole('button', { name: 'Delete selected object' }).click();
   await expect(viewer.getByRole('button', { name: 'Select Web app' })).toHaveCount(0);
   await expect(viewer.getByRole('button', { name: 'Select POST /api/login' })).toBeVisible();
@@ -128,7 +130,7 @@ test('creating a canvas object can be undone and redone', async ({ browser, requ
   }
   const bounds = await editor.locator('canvas').first().boundingBox();
   if (!bounds) throw new Error('Canvas is not visible');
-  await editor.getByRole('button', { name: 'Rectangle', exact: true }).click();
+  await editor.getByRole('button', { name: 'Service', exact: true }).click();
   await editor.mouse.click(bounds.x + 260, bounds.y + 250);
   await expect(viewer.getByRole('button', { name: 'Select Untitled rect' })).toBeVisible();
   await expect(editor.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
@@ -153,10 +155,50 @@ test('creating a board opens it immediately', async ({ page }) => {
       : { boards: [] },
   }));
   await page.goto('/');
-  await page.getByLabel('New board').fill('My diagram');
+  await page.getByRole('button', { name: 'My workspace Workspace' }).click();
+  const workspace = page.getByRole('dialog', { name: 'Workspace', exact: true });
+  await expect(workspace.getByText('My workspace', { exact: true })).toBeVisible();
+  await workspace.getByRole('button', { name: 'New workspace', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'New workspace' }).getByRole('textbox', { name: 'Workspace name' }))
+    .toBeVisible();
+  await page.getByRole('button', { name: 'Close workspace dialog' }).click();
+  await page.getByRole('button', { name: 'New board', exact: true }).click();
+  await page.getByRole('textbox', { name: 'New board', exact: true }).fill('My diagram');
   await page.getByRole('button', { name: 'Create board' }).click();
-  await expect(page.getByRole('heading', { name: 'Live board' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'My diagram' })).toBeVisible();
   await expect(page.getByRole('toolbar', { name: 'Canvas tools' })).toBeVisible();
+  await expect(page.getByRole('navigation', { name: 'Boards' }).getByRole('button', { name: /My diagram/ }))
+    .toHaveAttribute('aria-current', 'page');
+  await expect(page.locator('.side-bottom').getByText('designer', { exact: true })).toBeVisible();
+  await expect(page.locator('.side-bottom').getByRole('button', { name: /account|sign out/i })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+  await expect(page.getByRole('navigation', { name: 'Boards' })).toBeHidden();
+  await page.getByRole('button', { name: 'Account', exact: true }).click();
+  await expect(page.getByRole('menuitem', { name: 'Sign out' })).toBeVisible();
+});
+
+test('the API example creates real connected objects and opens the outline', async ({ page, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; owner_token: string } = await response.json();
+  await openEvaluationAccess(page);
+  await page.getByLabel('Board ID').fill(session.board_id);
+  await page.getByLabel('Access token').fill(session.owner_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Use API example' }).click();
+  await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
+  const objects = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+  });
+  const result: { objects: { id: string; text: string; startId?: string; endId?: string }[] } = await objects.json();
+  const ids = new Map(result.objects.map((object) => [object.text, object.id]));
+  expect(result.objects).toHaveLength(5);
+  expect(result.objects).toEqual(expect.arrayContaining([
+    expect.objectContaining({ text: 'HTTPS', startId: ids.get('Browser'), endId: ids.get('API') }),
+    expect.objectContaining({ text: 'SQL', startId: ids.get('API'), endId: ids.get('Database') }),
+  ]));
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Outline' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Select Database' })).toBeVisible();
 });
 
 test('evaluator and browser edits appear live for another viewer', async ({ browser, request }) => {
@@ -908,6 +950,7 @@ test('an offline tab does not confirm another tab change from a stale board', as
   });
   await expect(owner.getByText('Confirmed on server', { exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(observer.getByText('All changes saved', { exact: true })).toBeVisible();
+  await editor.unrouteAll({ behavior: 'wait' });
   await context.close();
   await owner.close();
 });
@@ -1052,6 +1095,17 @@ test('a commenter can mention a viewer who opens the notified object thread', as
     data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Comment target' },
   });
   expect(created.ok()).toBe(true);
+  const other = await request.post(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.owner_token}` },
+    data: { type: 'sticky', x: 360, y: 180, w: 200, h: 120, text: 'Other object' },
+  });
+  expect(other.ok()).toBe(true);
+  const { id: otherId } = await other.json<{ id: string }>();
+  const secondComment = await request.post(`/api/boards/${session.board_id}/objects/${otherId}/comments`, {
+    headers: { authorization: `Bearer ${session.owner_token}` }, data: { text: 'Already on the board' },
+  });
+  expect(secondComment.ok()).toBe(true);
+  expect((await request.get(`/api/boards/${session.board_id}/comments`)).status()).toBe(401);
 
   const commenter = await browser.newPage();
   const viewer = await browser.newPage();
@@ -1064,22 +1118,50 @@ test('a commenter can mention a viewer who opens the notified object thread', as
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-    await page.getByRole('button', { name: 'Select Comment target' }).click();
+    await expect(page.getByLabel('Object comments')).toContainText('Already on the board');
   }
 
+  const input = commenter.getByRole('textbox', { name: 'Comment' });
+  await expect(input).toBeDisabled();
+  await commenter.getByRole('button', { name: 'Select Comment target' }).click();
+  await commenter.getByText('Mention someone', { exact: true }).click();
   await expect(commenter.getByRole('button', { name: /^Mention viewer/ })).toBeVisible();
   await commenter.getByRole('button', { name: /^Mention viewer/ }).click();
-  const input = commenter.getByRole('textbox', { name: 'Comment' });
   await input.fill(`${await input.inputValue()}Please review this decision`);
-  await commenter.getByRole('button', { name: 'Add comment' }).click();
+  await commenter.getByRole('button', { name: 'Send comment' }).click();
   await expect(commenter.getByLabel('Object comments')).toContainText('Please review this decision');
+  await expect(viewer.getByRole('button', { name: 'View 1 comment on Comment target' })).toBeVisible({ timeout: 15_000 });
+  const threads = viewer.getByLabel('Object comments');
+  await viewer.getByRole('button', { name: 'View 1 comment on Other object' }).click();
+  await expect(threads.getByRole('button', { name: 'Other object' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(threads.getByText('Please review this decision')).toBeVisible();
 
   await viewer.getByRole('button', { name: 'Refresh notifications' }).click();
   await expect(viewer.getByText('commenter mentioned you on an object.')).toBeVisible();
+  const notificationsUrl = `/api/boards/${session.board_id}/notifications`;
+  const unreadResponse = await request.get(notificationsUrl, {
+    headers: { authorization: `Bearer ${session.viewer_token}` },
+  });
+  expect(unreadResponse.ok()).toBe(true);
+  const unreadSnapshot = await unreadResponse.json();
   await viewer.getByRole('button', { name: 'Open thread' }).click();
   await expect(viewer.getByLabel('Object comments')).toContainText('Please review this decision');
+  await expect(threads.getByRole('button', { name: 'Comment target' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(viewer.getByText('No unread notifications.', { exact: true })).toBeVisible();
+  await viewer.route(`**${notificationsUrl}`, (route) => route.fulfill({ json: unreadSnapshot }));
+  const [staleResponse] = await Promise.all([
+    viewer.waitForResponse((response) => response.url().endsWith(notificationsUrl)),
+    viewer.getByRole('button', { name: 'Refresh notifications' }).click(),
+  ]);
+  await staleResponse.finished();
   await expect(viewer.getByText('No unread notifications.', { exact: true })).toBeVisible();
   await expect(viewer.getByText('Viewer access is read only.', { exact: true })).toBeVisible();
+  await viewer.getByRole('button', { name: 'Workspace members' }).click();
+  const members = viewer.getByRole('dialog', { name: 'Workspace members' });
+  await expect(members.getByText('Members with access to this board.')).toBeVisible();
+  await expect(members.getByText('You', { exact: true })).toBeVisible();
+  await viewer.keyboard.press('Escape');
+  await expect(members).toBeHidden();
   await commenter.close();
   await viewer.close();
 });

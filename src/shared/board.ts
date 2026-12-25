@@ -13,6 +13,8 @@ export const notificationLimitError =
 
 export type BoardRole = 'owner' | 'editor' | 'commenter' | 'viewer';
 export type BoardMember = { id: string; role: BoardRole };
+export type ArchitectureKind = 'service' | 'database' | 'client' | 'gateway' | 'queue';
+export const architectureKinds = ['service', 'database', 'client', 'gateway', 'queue'] as const;
 
 export type BoardObject = {
   id: string;
@@ -22,6 +24,7 @@ export type BoardObject = {
   w: number;
   h: number;
   text: string;
+  architectureKind?: ArchitectureKind;
   startId?: string;
   endId?: string;
   frameId?: string;
@@ -127,6 +130,8 @@ export function isObjectInput(value: unknown): value is ObjectInput {
     object.w > 0 &&
     object.h > 0 &&
     typeof object.text === 'string' &&
+    (object.architectureKind === undefined ||
+      (object.type === 'rect' && architectureKinds.some((kind) => kind === object.architectureKind))) &&
     ['startId', 'endId', 'frameId'].every((key) =>
       object[key] === undefined || typeof object[key] === 'string') &&
     ['startPoint', 'endPoint'].every((key) => {
@@ -162,6 +167,7 @@ export function readObjects(doc: Y.Doc): BoardObject[] {
       w: object.get('w'),
       h: object.get('h'),
       text: text.toString(),
+      ...(object.has('architectureKind') ? { architectureKind: object.get('architectureKind') } : {}),
       ...(typeof object.get('startId') === 'string' ? { startId: object.get('startId') as string } : {}),
       ...(typeof object.get('endId') === 'string' ? { endId: object.get('endId') as string } : {}),
       ...(typeof object.get('frameId') === 'string' ? { frameId: object.get('frameId') as string } : {}),

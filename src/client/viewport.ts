@@ -2,12 +2,12 @@ import { connectorPoints, type BoardObject } from '../shared/board';
 
 type Viewport = { x: number; y: number; scale: number };
 
-export function arrowLayout([x1, y1, x2, y2]: [number, number, number, number]) {
+export function arrowLayout([x1, y1, x2, y2]: [number, number, number, number], bend = 24) {
   const dx = x2 - x1;
   const dy = y2 - y1;
   const length = Math.hypot(dx, dy) || 1;
-  const ox = -dy / length * 24;
-  const oy = dx / length * 24;
+  const ox = -dy / length * bend;
+  const oy = dx / length * bend;
   return {
     points: [x1, y1, x1 + dx / 3 + ox, y1 + dy / 3 + oy,
       x1 + 2 * dx / 3 + ox, y1 + 2 * dy / 3 + oy, x2, y2],

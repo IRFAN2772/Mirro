@@ -173,6 +173,59 @@ it('replays object creations saved before detached connector points were introdu
   })).ok).toBe(true);
 });
 
+it('persists rectangle architecture kinds through patches, deletion preconditions, and version restore', async () => {
+  const session = await (await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST',
+  })).json<{ board_id: string; editor_token: string }>();
+  const root = `http://mirro.test/api/boards/${session.board_id}`;
+  const headers = { authorization: `Bearer ${session.editor_token}` };
+  const endpoint = `${root}/objects`;
+  const intent = crypto.randomUUID();
+  const input = {
+    type: 'rect', x: 10, y: 20, w: 200, h: 100, text: 'API', architectureKind: 'service',
+  };
+  const createOptions = {
+    method: 'POST', headers: { ...headers, 'idempotency-key': intent }, body: JSON.stringify(input),
+  };
+  const create = await exports.default.fetch(endpoint, createOptions);
+  expect(create.ok).toBe(true);
+  const { id } = await create.json<{ id: string }>();
+  expect(await (await exports.default.fetch(endpoint, createOptions)).json()).toEqual({ id });
+  expect((await exports.default.fetch(endpoint, {
+    method: 'POST', headers, body: JSON.stringify({ ...input, type: 'sticky' }),
+  })).status).toBe(400);
+
+  const version = await (await exports.default.fetch(`${root}/versions`, {
+    method: 'POST', headers, body: JSON.stringify({ name: 'Service card' }),
+  })).json<{ id: string }>();
+  const changed = await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ architectureKind: 'gateway' }),
+  });
+  expect(changed.ok).toBe(true);
+  const current = (await (await exports.default.fetch(endpoint, { headers }))
+    .json<{ objects: BoardObject[] }>()).objects[0];
+  expect(current).toMatchObject({ id, architectureKind: 'gateway' });
+  expect((await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'DELETE', headers,
+    body: JSON.stringify({ operationId: crypto.randomUUID(), expected: { ...current, architectureKind: 'service' } }),
+  })).status).toBe(409);
+  expect((await exports.default.fetch(`${root}/versions/${version.id}/restore`, {
+    method: 'POST', headers,
+  })).ok).toBe(true);
+
+  const restored = (await (await exports.default.fetch(endpoint, { headers }))
+    .json<{ objects: BoardObject[] }>()).objects;
+  expect(restored).toEqual([{ ...input, id, architectureKind: 'service' }]);
+  expect((await exports.default.fetch(`${endpoint}/${id}`, {
+    method: 'PATCH', headers, body: JSON.stringify({ type: 'sticky' }),
+  })).ok).toBe(true);
+  const converted = (await (await exports.default.fetch(endpoint, { headers }))
+    .json<{ objects: BoardObject[] }>()).objects[0];
+  expect(converted).toEqual({
+    id, type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'API',
+  });
+}, 60_000);
+
 it('marks evaluator credentials and board data as non-cacheable', async () => {
   const response = await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' });
   expect(response.headers.get('cache-control')).toBe('no-store');
