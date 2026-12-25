@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { BoardObject } from '../shared/board';
+import { VoiceSticky } from './VoiceSticky';
 
 type Operation = 'cluster' | 'diagram' | 'summary';
 type AiState = 'queued' | 'running' | 'applying' | 'complete' | 'failed';
@@ -9,6 +10,7 @@ type AiJob = {
   provider: string;
   disclosure: string;
   change_count: number;
+  diagram_object_ids?: string[];
   summary?: { summary: string; action_items: string[] };
   failure?: { message: string };
   skipped?: string[];
@@ -55,6 +57,8 @@ function isJob(value: unknown): value is AiJob {
     'disclosure' in value && typeof value.disclosure === 'string' &&
     'change_count' in value && typeof value.change_count === 'number';
   if (!validJob) return false;
+  if ('diagram_object_ids' in value && value.diagram_object_ids !== undefined &&
+    (!Array.isArray(value.diagram_object_ids) || !value.diagram_object_ids.every((id: unknown) => typeof id === 'string'))) return false;
   if ('failure' in value && value.failure !== undefined) {
     if (!value.failure || typeof value.failure !== 'object' ||
       !('message' in value.failure) || typeof value.failure.message !== 'string') return false;
@@ -112,11 +116,17 @@ export default function AiPanel({
   userId,
   objects,
   canEdit,
+  waitingForEdits,
+  onShowDiagram,
+  voice,
 }: {
   board: string;
   userId: string;
   objects: BoardObject[];
   canEdit: boolean;
+  waitingForEdits: boolean;
+  onShowDiagram: (ids: string[]) => void;
+  voice?: { active: boolean; connected: boolean; onAdd: (text: string) => boolean };
 }) {
   const [operation, setOperation] = useState<Operation>('cluster');
   const [selected, setSelected] = useState<string[]>([]);
@@ -132,10 +142,11 @@ export default function AiPanel({
   const [knownJobId, setKnownJobId] = useState('');
   const [loadingKnownJob, setLoadingKnownJob] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
+  const promptField = useRef<HTMLTextAreaElement>(null);
   const stickies = objects.filter((object) => object.type === 'sticky');
   const busy = submitting || loadingKnownJob ||
     !!job && ['queued', 'running', 'applying'].includes(job.state);
-  const canSubmit = canEdit && !busy && !attempt && consent &&
+  const canSubmit = canEdit && !busy && !attempt && consent && !waitingForEdits &&
     (operation === 'cluster' ? selected.length > 0 && selected.length <= 50 :
       prompts[operation].trim().length > 0);
   const recoveredClusterIds = attempt?.body.operation === 'cluster'
@@ -240,7 +251,7 @@ export default function AiPanel({
   }
 
   async function submit(currentAttempt?: Attempt) {
-    if (!canEdit || busy) return;
+    if (!canEdit || busy || waitingForEdits) return;
     const stableAttempt = currentAttempt ?? {
       key: crypto.randomUUID(),
       body: operation === 'cluster'
@@ -394,11 +405,12 @@ export default function AiPanel({
     }
   }
 
-  return (
-    <section aria-labelledby="ai-facilitator-title" style={{ display: 'grid', gap: 12 }}>
-      <h2 id="ai-facilitator-title">AI facilitator</h2>
+  const diagramIds = job?.diagram_object_ids;
+  return (<>
+    <section className="ai-card" aria-label="AI workflow">
       <button
         type="button"
+        className="action"
         aria-expanded={panelOpen}
         aria-controls="ai-facilitator-controls"
         onClick={() => setPanelOpen((open) => !open)}
@@ -411,31 +423,10 @@ export default function AiPanel({
         </p>
       )}
       {panelOpen && (
-        <div id="ai-facilitator-controls" style={{ display: 'grid', gap: 12 }}>
+        <div id="ai-facilitator-controls" className="ai-controls">
       {!canEdit && <p className="edit-warning">Only board editors can request or undo AI changes.</p>}
 
-      <div style={{ display: 'grid', gap: 6 }}>
-        <label>
-          Load an AI job ID
-          <input
-            type="text"
-            value={knownJobId}
-            autoComplete="off"
-            spellCheck={false}
-            disabled={!canEdit || loadingKnownJob}
-            placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-            onChange={(event) => setKnownJobId(event.target.value)}
-          />
-        </label>
-        <button
-          type="button"
-          disabled={!canEdit || loadingKnownJob || !knownJobId.trim() || busy || !!attempt}
-          onClick={() => void loadKnownJob()}
-        >
-          {loadingKnownJob ? 'Loading job…' : 'Load AI job'}
-        </button>
-      </div>
-
+      <div className="ai-fields" hidden={job?.state === 'complete' && !submissionUncertain}>
       <label>
         Action
         <select
@@ -450,7 +441,7 @@ export default function AiPanel({
       </label>
 
       {operation === 'cluster' ? (
-        <fieldset disabled={!canEdit || !!attempt} style={{ margin: 0 }}>
+        <fieldset disabled={!canEdit || !!attempt} className="ai-sticky-list">
           <legend>Select sticky notes ({visibleSelected.length}/50)</legend>
           <div style={{ display: 'grid', gap: 6 }}>
             {stickies.length === 0 && <p>No sticky notes are available.</p>}
@@ -490,6 +481,7 @@ export default function AiPanel({
         <label>
           {operation === 'diagram' ? 'Diagram request' : 'Summary request'}
           <textarea
+            ref={promptField}
             rows={4}
             maxLength={4000}
             style={{ width: '100%', font: 'inherit' }}
@@ -523,15 +515,17 @@ export default function AiPanel({
       )}
 
       {!attempt && (
-        <button type="button" disabled={!canSubmit} onClick={() => void submit()}>
+        <button type="button" className="primary" disabled={!canSubmit} onClick={() => void submit()}>
           {submitting ? 'Submitting…' : `Run ${operation}`}
         </button>
       )}
+      {waitingForEdits && (!attempt || submissionUncertain) &&
+        <p role="status">AI can run after your saved board edits finish syncing.</p>}
+      </div>
 
       {submitting && <p role="status">Submitting AI request…</p>}
       {job && (
-        <div aria-live="polite">
-          <p>Job ID: <output aria-label="AI job ID">{job.id}</output></p>
+        <div className="ai-result" aria-live="polite">
           <p role="status">
             {job.state === 'complete'
               ? `AI job completed with ${job.change_count} recorded board change${job.change_count === 1 ? '' : 's'}.`
@@ -539,7 +533,11 @@ export default function AiPanel({
                 ? `AI job failed: ${job.failure?.message || 'Unknown failure'}`
                 : progressText[job.state]}
           </p>
-          <p>Provider: {job.provider}. {job.disclosure}</p>
+          <details>
+            <summary>Job details</summary>
+            <p>Job ID: <output aria-label="AI job ID">{job.id}</output></p>
+            <p>Provider: {job.provider}. {job.disclosure}</p>
+          </details>
           {job.summary && <section aria-label="AI summary">
             <h3>Summary at time of request</h3>
             <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{job.summary.summary}</p>
@@ -550,11 +548,15 @@ export default function AiPanel({
           </section>}
         </div>
       )}
+      {!!diagramIds?.length && !job?.undone_at && undoState !== 'done' &&
+        <button type="button" className="action" onClick={() => onShowDiagram(diagramIds)}>
+          Show diagram on canvas
+        </button>}
 
       {submissionUncertain && attempt && (
         <button
           type="button"
-          disabled={submitting || !canEdit || !consent || busy}
+          disabled={submitting || !canEdit || !consent || busy || waitingForEdits}
           onClick={() => void submit(attempt)}
         >
           Retry safely with the same request
@@ -577,18 +579,19 @@ export default function AiPanel({
 
       {error && <p className="error" role="alert">{error}</p>}
       {attempt && (
-        <p>
-          This prompt/request is stored on this device until you choose “Start another AI action.”
-          {' '}Attempt ID: <output aria-label="AI attempt ID">{attempt.key}</output>.
-        </p>
+        <details>
+          <summary>Saved request details</summary>
+          <p>This request stays on this device until you start another action.</p>
+          <p>Attempt ID: <output aria-label="AI attempt ID">{attempt.key}</output>.</p>
+        </details>
       )}
       {attempt && !job && !submitting && submissionUncertain && (
         <button type="button" disabled={!canEdit} onClick={abandonAttempt}>
           Clear uncertain attempt
         </button>
       )}
-      {attempt && ((job?.state === 'complete' && ['idle', 'done'].includes(undoState)) ||
-        job?.state === 'failed' || !job && !submitting && !submissionUncertain) && (
+      {((job?.state === 'complete' && ['idle', 'done'].includes(undoState)) ||
+        job?.state === 'failed' || attempt && !job && !submitting && !submissionUncertain) && (
         <button
           type="button"
           disabled={undoState === 'working'}
@@ -597,8 +600,29 @@ export default function AiPanel({
           Start another AI action
         </button>
       )}
+      <details className="ai-recovery">
+        <summary>Recover an existing job</summary>
+        <label>
+          Load an AI job ID
+          <input type="text" value={knownJobId} autoComplete="off" spellCheck={false}
+            disabled={!canEdit || loadingKnownJob}
+            placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            onChange={(event) => setKnownJobId(event.target.value)} />
+        </label>
+        <button type="button" disabled={!canEdit || loadingKnownJob || !knownJobId.trim() || busy || !!attempt}
+          onClick={() => void loadKnownJob()}>
+          {loadingKnownJob ? 'Loading job…' : 'Load AI job'}
+        </button>
+      </details>
         </div>
       )}
     </section>
-  );
+    {voice && <VoiceSticky board={board} userId={userId} {...voice}
+      onDiagram={!canEdit || !!attempt || busy ? undefined : (text) => {
+        changeOperation('diagram');
+        setPrompts((current) => ({ ...current, diagram: text }));
+        setPanelOpen(true);
+        window.requestAnimationFrame(() => promptField.current?.focus());
+      }} />}
+  </>);
 }

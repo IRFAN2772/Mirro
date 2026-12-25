@@ -532,6 +532,70 @@
     font-size: 12px;
   }
 
+  & .ai-drawer:not([hidden]) {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  & .ai-card {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+  }
+
+  & .ai-card h2 {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  & .ai-controls,
+  & .ai-fields:not([hidden]),
+  & .ai-card label:not(:has(input[type="checkbox"])) {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  & .ai-card input:not([type="checkbox"]),
+  & .ai-card select {
+    width: 100%;
+    min-width: 0;
+  }
+
+  & .ai-sticky-list {
+    min-width: 0;
+    max-height: 160px;
+    overflow: auto;
+    margin: 0;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+
+  & .ai-result,
+  & .ai-recovery {
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+
+  & .ai-card summary {
+    color: var(--muted);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  & .empty .row {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
   & .tabs {
     display: flex;
     gap: 18px;

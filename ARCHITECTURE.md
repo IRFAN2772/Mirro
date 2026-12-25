@@ -1,6 +1,7 @@
 # Mirro architecture
 
 [Back to README](./README.md) · [Local setup](./README.md#local-setup) ·
+[Feature map](#feature-map) · [AI diagram example](#ai-diagram-example) ·
 [Evaluator contract](./README.md#required-evaluator-endpoints) ·
 [Deployment](#deployment)
 
@@ -18,8 +19,10 @@ flowchart LR
     Canvas["Canvas · sticky notes, rectangles, ellipses, text,<br/>connectors, frames, service and database cards"]
     Review["Review · comments, mentions, notifications,<br/>share links, member roster, version history"]
     Assist["AI facilitator · cluster, diagram, summarize,<br/>record and review a voice sticky"]
-    Local["Service worker + local board cache<br/>Pending offline edits + local undo/redo"]
+    Local["Service worker + IndexedDB board cache<br/>Local pending edits + session undo/redo"]
+    Output["Templates and board export<br/>PNG, SVG, PDF"]
     Canvas <--> Local
+    Canvas <--> Output
   end
 
   GitHub["GitHub OAuth"]
@@ -46,6 +49,25 @@ flowchart LR
   Judges -->|"Exact evaluator API and role tokens"| Worker
 ```
 
+## Feature map
+
+| Area | How it works |
+| --- | --- |
+| Identity and workspaces | [GitHub OAuth](./src/worker/identity.ts) establishes a session using an HTTP-only cookie backed by a hashed token in D1. The [workspace sidebar](./src/client/IdentityPanel.tsx) lists accessible workspaces and boards, and refreshes board discovery while the app is open. |
+| Sharing, roles, and roster | The board Durable Object enforces owner, editor, commenter, and viewer permissions. Owners manage board invitations and membership; invited users receive board-scoped access. The roster shows who can access the active board and their roles. |
+| Canvas and editing | [React and Konva](./src/client/App.tsx) provide infinite pan and zoom, selection, movement, resizing, and inline labels. Objects are stickies, rectangles, ellipses, text, connectors, or frames. Architecture cards are styled rectangles. Attached connectors follow shape geometry, and moving a frame moves its grouped objects. Supported edits have session undo and redo. |
+| Templates | On an empty board, the API example creates connected architecture cards. Retro and user journey templates create labeled frames and starter notes. All template contents use the normal object creation and synchronization path and remain editable. |
+| Export | The [browser exporter](./src/client/board-export.ts) uses all synced canvas objects, not just visible ones. It builds vector SVG and rasterizes that representation for PNG and a single-page PDF. Export neither uploads content nor modifies the board. |
+| Realtime collaboration and presence | Browser and API writes enter the same server-authorized Yjs document. WebSocket subscribers receive persisted changes; role-labeled cursors travel as transient presence, not as board objects. |
+| Offline and reconnect | Cached objects allow an already prepared board to reopen offline. Supported changes persist on the device, scoped to board and identity, and replay on reconnect with idempotency and conflict checks. |
+| Persistence and version history | The Durable Object compacts its update log into Yjs snapshots. Separately, owners and editors can save, restore, or delete named versions. A restore updates the shared document, appends an audit record, and refreshes collaborators' history views. |
+| Comments, mentions, and notifications | Comments attach to an object and appear in a board-wide feed with canvas markers. Mentions target current board members; their in-app notifications link back to the object discussion and track read state. |
+| AI facilitator | Clustering arranges selected stickies into themes; diagrams create editable components and connectors; summaries add a digest and action items. Each job shows progress and writes through the normal board path with selective undo. |
+| Voice-to-sticky | Signed-in owners and editors record up to 30 seconds, transcribe on request, and review the result before creating a correctly sized sticky or drafting a diagram prompt. Mirro does not persist the recording. |
+| Load time at 2,000 objects | The [benchmark](./README.md#2000-object-benchmark) measures opening the board through canvas paint. Initial viewport culling and rendering only the first 100 outline rows keep offscreen content out of the first render. |
+| Panning at 2,000 objects | The [viewport filter](./src/client/viewport.ts) updates the render set during the drag. A separate test checks that newly visible objects paint before pointer release; it does not measure initial load or FPS. |
+| Evaluation and deployment | The separate evaluation Worker issues disposable tokens for the four roles and exposes the [exact evaluator endpoints](./README.md#required-evaluator-endpoints). API and browser sessions share the same board path. Production keeps evaluation access disabled. |
+
 ## Data model and ownership
 
 | Store | Records | Why it lives here |
@@ -56,8 +78,10 @@ flowchart LR
 | [Browser cache](./src/client/board-cache.ts) and [pending edits](./src/client/pending.ts) | Cached objects in IndexedDB; queued mutations scoped to a board and identity; undo/redo in memory | Reopen a prepared board offline and replay supported changes when the connection returns. |
 | [AI queue](./wrangler.jsonc) | Board ID and job ID | The queue triggers background work; the board stores job state and the content needed to process it. |
 
-Workspaces contain boards; workspace membership controls discovery. An invited
-user can discover their shared board without gaining access to sibling boards.
+An account can have many sessions. Users and workspaces have a many-to-many
+relationship through `workspace_members`; each board belongs to one workspace.
+Workspace membership controls discovery. An invited user can discover their
+shared board without gaining access to sibling boards.
 Despite the **Workspace members** UI label, its roster is for the active board.
 The count depends on that board; there is no fixed product-wide member count.
 Invitation links are expiring and revocable. The last owner cannot be removed.
@@ -67,19 +91,22 @@ Invitation links are expiring and revocable. The last owner cannot be removed.
 1. **Authorize, persist, then broadcast.** Browser and evaluator edits enter
    through the same object API. The board Durable Object checks the active role
    and validates each operation before committing it. Only then does it publish
-   the Yjs update over WebSocket. Named cursors travel as transient presence,
+   the Yjs update over WebSocket. Role-labeled cursors travel as transient presence,
    not document state.
 2. **Merge without replacing the whole board.** Reconnecting clients load the
-   latest snapshot and replay locally queued supported edits. Partial patches
-   preserve unrelated changes. The server merges disjoint text edits and
-   reports overlapping edits as conflicts; they are not silently overwritten.
+   latest snapshot and replay locally queued creates, moves, resizes, text
+   edits, and deletions. Retries use the same mutation identity so a lost
+   acknowledgement does not duplicate a committed edit. Partial patches
+   preserve unrelated fields. The server merges disjoint text edits and
+   reports overlapping edits as conflicts rather than silently overwriting them.
 3. **Compact and restore.** The board loads its last Yjs snapshot and subsequent
    updates on startup. Every 100 accepted edits it atomically compacts those
    updates into a snapshot. A named version is separate from compaction;
    restoring it reconciles the live document and records the restore.
 4. **Review in context.** Object comments and mention notifications are durable
-   board records, not canvas objects. Mentions target current board members,
-   who can open the referenced comment and mark the notification read.
+   board records, not canvas objects. A comment and its notifications are
+   saved together. The client refreshes these records over HTTP; object edits
+   and presence use the board WebSocket.
 
 ## AI job lifecycle and shared undo
 
@@ -91,25 +118,48 @@ applying the validated result. The board commits the collaborative edit and its
 undo receipt together, then broadcasts the edit like any other board change.
 When an authorized collaborator undoes a job, the board reverses only changes
 it can safely undo without overwriting later edits.
+The client waits for outstanding edits before submitting a new job so that
+the source snapshot includes the user's latest changes. Completed diagrams
+report their object IDs so the client can fit the result without changing the
+shared board.
+
+### AI diagram example
+
+**Prompt entered in Mirro:**
+
+> create a diagram for a user client where client requests for a user details it checks with the api service api service first check with the redis cache if the user's details found in the redis cache it will directly respond to the user if not it will go to the database then update the redis and then responde the client
+
+![Actual Mirro-generated cache-aside diagram with Client, API Service, Redis Cache, Database, and labeled request and response arrows](./docs/ai-cache-aside.png)
+
+The export shows the generated Client, API Service, Redis Cache, and Database
+cards and their labeled connectors, including the cache-hit response and the
+cache-miss database fetch and cache update. For this kind of request, the Worker
+validates the model's graph before the board lays out its components and
+creates ordinary editable objects. The cache and database are part of the
+example design, not services Mirro uses to run its own backend.
+
+### Voice capture and transcription
 
 Voice is a separate short request, not a queued board mutation. The browser
 records locally, then sends bounded audio when the user chooses **Transcribe**.
 The Worker checks the signed-in user's board role and rate limit before calling
-Whisper. The editable transcript stays a draft until **Add sticky note** uses
-the same creation path as a manually typed sticky.
+Whisper. **Add sticky note** measures wrapped transcript text before saving
+normal, shared object geometry. **Use transcript for diagram** instead copies
+the draft into the diagram form without submitting it or carrying over consent.
 
 ## Large-board rendering
 
 The client receives the full board state, but canvas rendering is limited to
-objects in or near the viewport. The object outline mounts only the first 100
-entries and reveals the rest in batches. Neither optimization alters the
+objects in or near the viewport. Panning updates that render window during
+the drag rather than waiting for pointer release. The outline mounts the first
+100 entries and reveals the rest in batches. Neither optimization alters the
 document: objects outside the viewport or the initial outline remain in the
 shared board.
 
-The [2,000-object benchmark](./README.md#2000-object-benchmark) passed the
-under-two-second target in five Chrome runs, with board-open-to-paint times of
-**0.56–0.96 seconds**. The [performance test](./e2e/performance.spec.ts) asserts
-both the time limit and outline batching.
+| Check | What it measures | Result |
+| --- | --- | --- |
+| [Load time at 2,000 objects](./README.md#2000-object-benchmark) | **Open board** through receipt of the full board and first canvas paint. Seeding is excluded. | **0.47–0.65 seconds** across five separate Chrome sessions opening the same pre-seeded board. |
+| [Panning at 2,000 objects](./README.md#2000-object-panning-check) | After opening a 2,000-object Yjs snapshot, drag into a previously offscreen area and check its pixels before releasing the pointer. | The newly visible note painted during the drag. This is a rendering check, not an FPS benchmark. |
 
 ## Design trade-offs
 

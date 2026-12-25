@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
-  ArrowUpRight, Bell, Box, Boxes, Check, ChevronRight, CircleHelp, Database, Frame, Hand, Layers, List, Maximize,
+  ArrowUpRight, Bell, Box, Boxes, Check, ChevronRight, CircleHelp, Database, Download, Frame, Hand, KeyRound, Layers, List, Maximize,
   MessageSquare, Minus, MousePointer2, PanelLeftClose, Plus, Redo2, Send, Share2, Sparkles, StickyNote,
   Trash2, Type, Undo2, X,
 } from 'lucide-react';
@@ -15,7 +15,8 @@ import {
 import AiPanel from './AiPanel';
 import { IdentityPanel } from './IdentityPanel';
 import { SharePanel } from './SharePanel';
-import { VoiceSticky } from './VoiceSticky';
+import { boardFont, stickyLineHeight, stickyPadding, stickySize } from './board-text';
+import type { BoardExportFormat } from './board-export';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingGeometry, type PendingObject } from './pending';
 import type { Role } from '../shared/identity';
@@ -44,6 +45,10 @@ const canvasTools = [
   ['database', 'Database', Database], ['text', 'Text', Type], ['sticky', 'Note', StickyNote],
   ['connector', 'Connect', ArrowUpRight], ['frame', 'Frame', Frame],
 ] as const;
+const boardTemplates = {
+  retro: ['What went well', 'What could improve', 'Actions to take'],
+  journey: ['Discover', 'Get started', 'Reach the goal', 'Follow up'],
+};
 
 const oversizedPendingError = 'A saved change exceeds the server size limit. It remains on this device and was not applied.';
 const capacityPendingError = "A saved change would exceed the board's 7 MiB limit. It remains on this device and was not applied.";
@@ -355,12 +360,15 @@ function BoardShape({
           stroke={selected && connecting ? '#5148d7' : undefined} />}
         {type === 'frame' && <Rect width={w} height={28} fill="#dfe4ff" />}
         {!card && <Text
-          x={type === 'connector' ? line.labelX : 10}
-          y={type === 'connector' ? line.labelY : 10}
-          width={type === 'connector' ? 120 : Math.max(w - 20, 1)}
+          x={type === 'connector' ? line.labelX : stickyPadding}
+          y={type === 'connector' ? line.labelY : stickyPadding}
+          width={type === 'connector' ? 120 : Math.max(w - 2 * stickyPadding, 1)}
+          height={type === 'sticky' ? Math.max(0, h - 2 * stickyPadding) : undefined}
+          lineHeight={type === 'sticky' ? stickyLineHeight : 1}
+          ellipsis={type === 'sticky'}
           text={text} fontSize={type === 'connector' ? 11 : 15} fill="#172438"
           align={type === 'connector' ? 'center' : 'left'}
-          fontFamily={type === 'connector' ? 'monospace' : 'Inter, system-ui, sans-serif'}
+          fontFamily={type === 'connector' ? 'monospace' : boardFont}
         />}
       </Group>
       {selected && editable && type !== 'connector' && (
@@ -451,7 +459,9 @@ export function App() {
   const [size, setSize] = useState({ width: 1, height: 1 });
   const [sidebar, setSidebar] = useState(true);
   const [drawer, setDrawer] = useState<Drawer | null>('comments');
-  const [dialog, setDialog] = useState<'share' | 'help' | 'members' | null>(null);
+  const [dialog, setDialog] = useState<'share' | 'help' | 'members' | 'evaluation' | 'export' | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
   const [accountTrigger, setAccountTrigger] = useState<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ x: 0, y: 0, scale: 1 });
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -913,6 +923,7 @@ export function App() {
     if (session && !closeBoard()) return;
     const next = { board: boardId, role, userId, name };
     setSession(next);
+    if (window.matchMedia('(max-width: 720px)').matches) setDrawer(null);
     setBoard('');
     setStatus('Not connected');
     try {
@@ -1004,6 +1015,8 @@ export function App() {
       }
 
       setToken('');
+      setDialog(null);
+      if (window.matchMedia('(max-width: 720px)').matches) setDrawer(null);
       const next = { board: board.trim(), role: result.role, userId: result.user_id };
       try {
         sessionStorage.setItem('mirro:active-board', JSON.stringify(next));
@@ -1068,6 +1081,18 @@ export function App() {
       }, nodes.length + index)) return;
     }
     fitBounds(startX, y, startX + 664, y + 76);
+  }
+
+  function addTemplate(template: keyof typeof boardTemplates) {
+    const columns = boardTemplates[template];
+    for (const [index, text] of columns.entries()) {
+      const x = 80 + index * 330;
+      const frameId = createObject({ type: 'frame', x, y: 160, w: 300, h: 240, text }, index * 2);
+      if (!frameId || !createObject({
+        type: 'sticky', x: x + 24, y: 216, w: 200, h: 120, text: '', frameId,
+      }, index * 2 + 1)) return;
+    }
+    fitBounds(80, 160, 50 + columns.length * 330, 400);
   }
 
   function addObject(event: FormEvent<HTMLFormElement>) {
@@ -1645,17 +1670,18 @@ export function App() {
     }
   }
 
-  const savedIds = new Set(objects.map((object) => object.id));
-  const visibleObjects = applyPendingObjects(objects, pending).map((object) =>
-    dragPreview?.id === object.id ? { ...object, ...dragPreview.patch } : object);
-  const objectsById = new Map(visibleObjects.map((object) => [object.id, object]));
+  const savedIds = useMemo(() => new Set(objects.map((object) => object.id)), [objects]);
+  const visibleObjects = useMemo(() => applyPendingObjects(objects, pending).map((object) =>
+    dragPreview?.id === object.id ? { ...object, ...dragPreview.patch } : object), [objects, pending, dragPreview]);
+  const objectsById = useMemo(() => new Map(visibleObjects.map((object) => [object.id, object])), [visibleObjects]);
   const commentsByObject = new Map<string, BoardComment[]>();
   for (const comment of comments) {
     const thread = commentsByObject.get(comment.object_id);
     if (thread) thread.push(comment);
     else commentsByObject.set(comment.object_id, [comment]);
   }
-  const directed = new Set(visibleObjects.flatMap(({ startId, endId }) => startId && endId ? [`${startId}:${endId}`] : []));
+  const directed = useMemo(() => new Set(visibleObjects.flatMap(({ startId, endId }) =>
+    startId && endId ? [`${startId}:${endId}`] : [])), [visibleObjects]);
   const connectorBend = ({ startId, endId }: BoardObject) =>
     startId && endId && directed.has(`${endId}:${startId}`) ? 24 : 0;
   const selectedObject = visibleObjects.find((object) => object.id === selectedId);
@@ -1670,7 +1696,7 @@ export function App() {
   const unread = notifications.filter((item) => item.read_at === undefined);
   const rejectedChanges = pending.filter((change) => rejectedPending.current.has(change.id));
   const layerOrder = (object: BoardObject) => object.type === 'frame' ? 0 : object.type === 'connector' ? 1 : 2;
-  const canvasObjects = objectsInViewport(visibleObjects, viewport, width, height)
+  const canvasObjects = objectsInViewport(visibleObjects, viewport, width, height, objectsById)
     .sort((a, b) => layerOrder(a) - layerOrder(b));
   const editingObject = textDraft ? objectsById.get(textDraft.id) : undefined;
   const editingLine = editingObject?.type === 'connector'
@@ -1726,16 +1752,49 @@ export function App() {
       (height - 170) / Math.max(1, bottom - top)));
     setViewport({ scale, x: (width - (left + right) * scale) / 2, y: (height - (top + bottom) * scale) / 2 });
   }
-  function fitBoard() {
-    if (!visibleObjects.length) { setViewport({ x: 0, y: 0, scale: 1 }); return; }
-    const bounds = visibleObjects.flatMap((object) => object.type === 'connector'
-      ? [connectorPoints(object, objectsById)]
-      : [[object.x, object.y, object.x + object.w, object.y + object.h]]);
+  function fitObjects(items: BoardObject[]) {
+    const bounds = items.map((object) => object.type === 'connector'
+      ? connectorPoints(object, objectsById)
+      : [object.x, object.y, object.x + object.w, object.y + object.h]);
     const left = Math.min(...bounds.map(([x1, , x2]) => Math.min(x1, x2)));
     const right = Math.max(...bounds.map(([x1, , x2]) => Math.max(x1, x2)));
     const top = Math.min(...bounds.map(([, y1, , y2]) => Math.min(y1, y2)));
     const bottom = Math.max(...bounds.map(([, y1, , y2]) => Math.max(y1, y2)));
     fitBounds(left, top, right, bottom);
+  }
+  function fitBoard() {
+    if (!visibleObjects.length) { setViewport({ x: 0, y: 0, scale: 1 }); return; }
+    fitObjects(visibleObjects);
+  }
+
+  async function downloadBoard(format: BoardExportFormat) {
+    const openedDialog = dialogRef.current;
+    setExporting(true);
+    setExportError('');
+    try {
+      const { exportBoard } = await import('./board-export');
+      await exportBoard(objects, boardName, format);
+      if (openedDialog?.open) openedDialog.close();
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : 'Unable to export the board.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  function saveVoiceSticky(text: string) {
+    if (!localReady) {
+      setError('Unable to save the transcript locally. Your draft has not been discarded.');
+      return false;
+    }
+    const { w, h } = stickySize(text);
+    const id = createObject({
+      type: 'sticky', text, w, h,
+      x: (width / 2 - viewport.x) / viewport.scale - w / 2,
+      y: (height / 2 - viewport.y) / viewport.scale - h / 2,
+    });
+    if (id) setSelectedId(id);
+    return id !== null;
   }
   function sendPresence(message: object) {
     const socket = socketRef.current;
@@ -1915,30 +1974,27 @@ export function App() {
                 )}
               </section>
             )}
-            <div hidden={drawer !== 'ai'}><AiPanel
+            <div className="ai-drawer" hidden={drawer !== 'ai'}><AiPanel
               key={`${session.board}:${session.userId}`}
               board={session.board}
               userId={session.userId}
               objects={objects}
               canEdit={!!canEditObjects}
+              waitingForEdits={status !== 'Connected' || !!pending.length || !!pendingGeometry || lifecycleBusy || unsavedText}
+              onShowDiagram={(ids) => {
+                const items = ids.flatMap((id) => {
+                  const object = objectsById.get(id);
+                  return object ? [object] : [];
+                });
+                if (items.length) {
+                  setError('');
+                  fitObjects(items);
+                } else setError('No diagram objects are available yet. Wait for sync and try again.');
+              }}
+              voice={canEditObjects && !evaluation
+                ? { active: drawer === 'ai', connected: status === 'Connected', onAdd: saveVoiceSticky }
+                : undefined}
             />
-              {canEditObjects && !evaluation && <VoiceSticky
-                key={`voice:${session.board}:${session.userId}`}
-                board={session.board} userId={session.userId} active={drawer === 'ai'} connected={status === 'Connected'}
-                onAdd={(text) => {
-                  if (!localReady) {
-                    setError('Unable to save the transcript locally. Your draft has not been discarded.');
-                    return false;
-                  }
-                  const id = createObject({
-                    type: 'sticky', text, w: 200, h: 120,
-                    x: (width / 2 - viewport.x) / viewport.scale - 100,
-                    y: (height / 2 - viewport.y) / viewport.scale - 60,
-                  });
-                  if (id) setSelectedId(id);
-                  return id !== null;
-                }}
-              />}
             </div>
             {(drawer === 'history' || showAll) && <section aria-label="Version history">
               <h2>Version history</h2>
@@ -2035,18 +2091,11 @@ export function App() {
                 <button type="button" onClick={closeBoard}
                   disabled={historyBusy || !!pendingGeometry || lifecycleBusy}><X size={16} /> Close board</button>
               </>}
+              {!session && evaluationAvailable && <button type="button" onClick={() => {
+                setError(''); setDialog('evaluation');
+              }}><KeyRound size={16} /> Evaluation access</button>}
               <button type="button" onClick={() => setDialog('help')}><CircleHelp size={16} /> Help &amp; shortcuts</button>
             </>} />
-          {!session && evaluationAvailable && <details>
-            <summary>Evaluation access</summary>
-            <form onSubmit={openBoard} className="form">
-              <h2>Open evaluation board</h2>
-              <p>Use a board ID and token from an evaluation session.</p>
-              <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
-              <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
-              <button type="submit" className="primary">Open board</button>
-            </form>
-          </details>}
         </aside>
       <section className="editor" aria-label="Whiteboard">
         <header className="editor-top">
@@ -2063,6 +2112,8 @@ export function App() {
               </button>
               <button type="button" className={drawer === 'ai' ? 'icon chosen' : 'icon'} aria-label="AI facilitator"
                 title="AI facilitator" aria-pressed={drawer === 'ai'} onClick={() => toggleDrawer('ai')}><Sparkles size={16} /></button>
+              <button type="button" className="icon" aria-label="Export board" title="Export board" disabled={!objects.length}
+                onClick={() => { setExportError(''); setDialog('export'); }}><Download size={16} /></button>
               {session.role === 'owner' && <button type="button" className="primary" onClick={() => setDialog('share')}>
                 <Share2 size={15} /> Share
               </button>}
@@ -2146,9 +2197,11 @@ export function App() {
               });
             }}
             onMouseLeave={() => sendPresence({ type: 'leave' })}
-            onDragEnd={(event) => setViewport((current) => ({
-              ...current, x: event.target.x(), y: event.target.y(),
-            }))}
+            onDragMove={(event) => {
+              if (event.target !== event.target.getStage()) return;
+              const { x, y } = event.target.position();
+              setViewport((current) => ({ ...current, x, y }));
+            }}
             onWheel={(event) => {
               event.evt.preventDefault();
               const point = event.target.getStage()?.getPointerPosition();
@@ -2238,6 +2291,8 @@ export function App() {
               <button className="primary" type="button" disabled={!localReady}
                 onClick={() => setTool('rect')}>Add a shape</button>
               <button className="action" type="button" disabled={!localReady} onClick={addApiExample}>Use API example</button>
+              <button className="action" type="button" disabled={!localReady} onClick={() => addTemplate('retro')}>Use retro template</button>
+              <button className="action" type="button" disabled={!localReady} onClick={() => addTemplate('journey')}>Use user journey template</button>
             </div>}
           </div>}
           <div className="legend-mini"><span><i /> Sync request</span></div>
@@ -2260,7 +2315,7 @@ export function App() {
             style={{ left: viewport.x + cursor.x * viewport.scale, top: viewport.y + cursor.y * viewport.scale }}
           >&gt; <span>{cursor.name}</span></div>
         ))}
-        {error && <p className="error board-error" role="alert">{error}</p>}
+        {error && dialog !== 'evaluation' && <p className="error board-error" role="alert">{error}</p>}
         </div>
         {review}
         </div>
@@ -2286,10 +2341,27 @@ export function App() {
       </div>
       {dialog && <dialog ref={dialogRef} onClose={() => setDialog(null)} aria-labelledby="board-dialog-title">
         <div className="panel-title"><h2 id="board-dialog-title">{dialog === 'share' ? 'Share board'
-          : dialog === 'members' ? 'Workspace members' : 'Help & shortcuts'}</h2>
+          : dialog === 'members' ? 'Workspace members' : dialog === 'evaluation' ? 'Open evaluation board'
+            : dialog === 'export' ? 'Export board' : 'Help & shortcuts'}</h2>
           <button type="button" className="icon" aria-label="Close dialog" onClick={() => dialogRef.current?.close()}><X size={17} /></button>
         </div>
         <div className="dialog-body">
+          {dialog === 'evaluation' && <form onSubmit={openBoard} className="form">
+            <p>Use the board ID and access token from your evaluation session.</p>
+            <label>Board ID<input value={board} onChange={(event) => setBoard(event.target.value)} required /></label>
+            <label>Access token<input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} required /></label>
+            {error && <p className="error" role="alert">{error}</p>}
+            <button type="submit" className="primary" disabled={status === 'Connecting'}>Open board</button>
+          </form>}
+          {dialog === 'export' && <section>
+            <p>Export all synced canvas objects, including those outside the current view.</p>
+            <div className="row">
+              {(['png', 'svg', 'pdf'] as const).map((format) => <button key={format} type="button" className="action"
+                disabled={exporting} onClick={() => void downloadBoard(format)}>Download {format.toUpperCase()}</button>)}
+            </div>
+            {exporting && <p role="status">Preparing export…</p>}
+            {exportError && <p className="error" role="alert">{exportError}</p>}
+          </section>}
           {dialog === 'share' && session?.role === 'owner' && <SharePanel board={session.board} />}
           {dialog === 'help' && <section>
             <p>Double-click a shape or connection to edit its label. Choose Connect, then select the start and end shapes.</p>

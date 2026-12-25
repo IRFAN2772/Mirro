@@ -1,9 +1,63 @@
 import { expect, test, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 async function openEvaluationAccess(page: Page, url = '/') {
   await page.goto(url);
   await page.getByText('Evaluation access', { exact: true }).click();
 }
+
+for (const [template, titles] of [
+  ['retro', ['What went well', 'What could improve', 'Actions to take']],
+  ['user journey', ['Discover', 'Get started', 'Reach the goal', 'Follow up']],
+] as const) {
+  test(`creates editable frames and stickies from the ${template} template`, async ({ page, request }) => {
+    const sessionResponse = await request.post('/api/eval/session');
+    const { board_id, owner_token } = await sessionResponse.json<{ board_id: string; owner_token: string }>();
+    if (template === 'user journey') await page.setViewportSize({ width: 390, height: 640 });
+    await openEvaluationAccess(page);
+    await expect(page.getByRole('dialog', { name: 'Open evaluation board' })).toBeInViewport();
+    await page.getByLabel('Board ID').fill(board_id);
+    await page.getByLabel('Access token').fill(owner_token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: `Use ${template} template` }).click();
+    await expect(page.getByText('All changes saved', { exact: true })).toBeVisible({ timeout: 15_000 });
+    const response = await request.get(`/api/boards/${board_id}/objects`, {
+      headers: { authorization: `Bearer ${owner_token}` },
+    });
+    const { objects } = await response.json<{ objects: { id: string; text: string; type: string; x: number; frameId?: string }[] }>();
+    const frames = objects.filter((object) => object.type === 'frame').sort((a, b) => a.x - b.x);
+    expect(frames.map((object) => object.text)).toEqual([...titles]);
+    expect(objects.filter((object) => object.type === 'sticky').sort((a, b) => a.x - b.x).map((object) => object.frameId))
+      .toEqual(frames.map((object) => object.id));
+  });
+}
+
+test('downloads all synced objects as SVG, PNG and PDF', async ({ page, request }) => {
+  const sessionResponse = await request.post('/api/eval/session');
+  const { board_id, owner_token } = await sessionResponse.json<{ board_id: string; owner_token: string }>();
+  const text = 'Offscreen <API> & cache';
+  const object = await request.post(`/api/boards/${board_id}/objects`, {
+    headers: { authorization: `Bearer ${owner_token}` },
+    data: { type: 'sticky', x: 2000, y: -300, w: 260, h: 140, text },
+  });
+  expect(object.ok()).toBe(true);
+  await openEvaluationAccess(page);
+  await page.getByLabel('Board ID').fill(board_id);
+  await page.getByLabel('Access token').fill(owner_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  for (const [format, magic] of [
+    ['SVG', '<svg'], ['PNG', '\x89PNG\r\n\x1a\n'], ['PDF', '%PDF-'],
+  ] as const) {
+    await page.getByRole('button', { name: 'Export board' }).click();
+    const [download] = await Promise.all([
+      page.waitForEvent('download'), page.getByRole('button', { name: `Download ${format}` }).click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(new RegExp(`\\.${format.toLowerCase()}$`));
+    const contents = await readFile(await download.path());
+    expect(contents.subarray(0, magic.length).toString('latin1')).toBe(magic);
+    if (format === 'SVG') expect(contents.toString()).toContain('Offscreen &lt;API&gt; &amp; cache');
+  }
+});
 
 test('create and connect a request diagram directly on the canvas', async ({ browser, request }) => {
   test.slow();

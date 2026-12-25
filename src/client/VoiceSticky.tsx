@@ -14,12 +14,13 @@ function release(capture: Capture) {
   capture.recorder?.stream.getTracks().forEach((track) => track.stop());
 }
 
-export function VoiceSticky({ board, userId, active, connected, onAdd }: {
+export function VoiceSticky({ board, userId, active, connected, onAdd, onDiagram }: {
   board: string;
   userId: string;
   active: boolean;
   connected: boolean;
   onAdd: (text: string) => boolean;
+  onDiagram?: (text: string) => void;
 }) {
   const capture = useRef<Capture | null>(null);
   const [phase, setPhase] = useState<'idle' | 'opening' | 'recording' | 'transcribing'>('idle');
@@ -134,7 +135,7 @@ export function VoiceSticky({ board, userId, active, connected, onAdd }: {
     }
   }
 
-  return <section className="form" aria-label="Voice to sticky note">
+  return <section className="form ai-card" aria-label="Voice to sticky note">
     <h2><Mic size={16} /> Voice to sticky note</h2>
     <p>Record up to {voiceSeconds} seconds. Only Transcribe sends the clip to Cloudflare Workers AI.</p>
     {error && <p className="error" role="alert">{error}</p>}
@@ -151,9 +152,11 @@ export function VoiceSticky({ board, userId, active, connected, onAdd }: {
     {(phase !== 'idle' || clip) && <button type="button" onClick={cancel}>Discard recording</button>}
     {draft !== null && <>
       <label>Transcript<textarea value={draft} onChange={(event) => setDraft(event.target.value)} /></label>
-      <button type="button" disabled={!draft.trim()} onClick={() => {
+      <button type="button" className="primary" disabled={!draft.trim()} onClick={() => {
         if (onAdd(draft.trim())) setDraft(null);
       }}>Add sticky note</button>
+      {onDiagram && <button type="button" disabled={!draft.trim() || draft.trim().length > 4000}
+        onClick={() => onDiagram(draft.trim())}>Use transcript for diagram</button>}
       <button type="button" onClick={() => setDraft(null)}>Discard transcript</button>
     </>}
   </section>;

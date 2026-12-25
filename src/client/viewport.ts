@@ -21,13 +21,13 @@ export function objectsInViewport(
   viewport: Viewport,
   width: number,
   height: number,
+  byId = new Map(objects.map((object) => [object.id, object])),
 ): BoardObject[] {
   const margin = 16 / viewport.scale;
   const left = -viewport.x / viewport.scale - margin;
   const top = -viewport.y / viewport.scale - margin;
   const right = (width - viewport.x) / viewport.scale + margin;
   const bottom = (height - viewport.y) / viewport.scale + margin;
-  const byId = new Map(objects.map((object) => [object.id, object]));
   return objects.filter((object) => {
     if (object.type === 'connector') {
       const [x1, y1, x2, y2] = connectorPoints(object, byId);

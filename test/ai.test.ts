@@ -764,6 +764,12 @@ it('applies a diagram through the authoritative board and supports shared undo',
   expect(applied.objects.map((object) => object.text)).toEqual(
     expect.arrayContaining(['Existing context', 'Start', 'Finish']),
   );
+  const status = await worker.fetch(new Request(`http://mirro.test/api/boards/${current.board_id}/ai/${job.id}`, {
+    headers: { authorization: `Bearer ${current.owner_token}` },
+  }), aiEnv);
+  expect(await status.json()).toMatchObject({
+    diagram_object_ids: applied.objects.filter((object) => object.text !== 'Existing context').map((object) => object.id),
+  });
   expect(await undoAi(current, job.id, aiEnv)).toEqual({ id: job.id, status: 'undone', skipped: [] });
   const undone = await listObjects(current);
   expect(undone.objects.map((object) => object.text)).toEqual(['Existing context']);

@@ -85,6 +85,7 @@ type PublicAiJob = Omit<AiJob,
   'changes' | 'processing_token' | 'outbox_attempts' | 'next_delivery_at'> & {
   disclosure: string;
   change_count: number;
+  diagram_object_ids?: string[];
   summary?: SummaryResult;
 };
 type AiQueueMessage = { board_id: string; job_id: string };
@@ -284,6 +285,8 @@ function publicAiJob(job: AiJob): PublicAiJob {
     ...visible,
     disclosure: `The selected or complete board content is sent to ${aiProvider}.`,
     change_count: changes?.length ?? 0,
+    ...(job.state === 'complete' && job.operation === 'diagram' && changes
+      ? { diagram_object_ids: changes.flatMap((change) => change.kind === 'created' ? [change.id] : []) } : {}),
     ...(job.state === 'complete' && job.operation === 'summary' && job.result && 'summary' in job.result
       ? { summary: job.result } : {}),
   };

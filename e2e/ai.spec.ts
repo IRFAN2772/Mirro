@@ -1,5 +1,12 @@
 import { expect, type Page, test } from '@playwright/test';
 import * as Y from 'yjs';
+import type { ObjectInput } from '../src/shared/board';
+
+function addTestObject(doc: Y.Doc, id: string, { x, y, w, h, type, text }: ObjectInput) {
+  doc.getMap('objects').set(id, new Y.Map(Object.entries({
+    type, position: { x, y }, w, h, text: new Y.Text(text),
+  })));
+}
 
 test.use({ launchOptions: { args: ['--use-fake-device-for-media-stream'] } });
 
@@ -44,10 +51,11 @@ test.describe('voice recording', () => {
     const userId = 'user:00000000-0000-4000-8000-000000000001';
     await page.addInitScript(({ board, userId }) => sessionStorage.setItem('mirro:active-board',
       JSON.stringify({ board, userId, role: 'owner' })), { board, userId });
+    const doc = new Y.Doc();
+    let publish = () => { throw new Error('Board socket not connected'); };
     await page.routeWebSocket(`**/api/boards/${board}/sync`, (socket) => {
-      const doc = new Y.Doc();
       socket.send(Buffer.from(Y.encodeStateAsUpdate(doc)));
-      doc.destroy();
+      publish = () => { socket.send(Buffer.from(Y.encodeStateAsUpdate(doc))); };
     });
     const uploads: Buffer[] = [];
     await page.route(`**/api/boards/${board}/voice`, async (route) => {
@@ -56,17 +64,29 @@ test.describe('voice recording', () => {
       if (uploads.length === 1) return route.fulfill({ status: 429, body: 'Daily allowance used up. Try again after 00:00 UTC.' });
       await route.fulfill({ json: { text: 'Draft transcript' } });
     });
-    const created: Array<{ type: string; text: string }> = [];
+    const created: ObjectInput[] = [];
+    let stickyId = '';
     await page.route(`**/api/boards/${board}/objects`, async (route) => {
       if (route.request().method() !== 'POST') return route.fallback();
       const input = route.request().postDataJSON();
       created.push(input);
-      await route.fulfill({ json: { id: input.id } });
+      stickyId = route.request().headers()['idempotency-key'];
+      await route.fulfill({ json: { id: stickyId } });
+    });
+    const diagramId = 'generated-service';
+    const submitted: unknown[] = [];
+    await page.route(`**/api/boards/${board}/ai`, async (route) => {
+      submitted.push(route.request().postDataJSON());
+      addTestObject(doc, diagramId, { type: 'rect', x: 4500, y: 10, w: 200, h: 80, text: 'API service' });
+      publish();
+      await route.fulfill({ json: { ...completeJob(route.request().headers()['idempotency-key']),
+        diagram_object_ids: [diagramId] } });
     });
     await page.goto('/');
     await openAiControls(page);
     await page.getByRole('button', { name: 'Start recording' }).click();
     await expect(page.getByText('Recording…', { exact: true })).toBeVisible();
+    await page.waitForTimeout(350); // Let the synthetic mic deliver enough frames for a decodable clip.
     await page.getByRole('button', { name: 'Stop recording' }).click();
     await expect(page.getByRole('button', { name: 'Transcribe', exact: true })).toBeVisible();
     expect(uploads).toHaveLength(0);
@@ -83,9 +103,29 @@ test.describe('voice recording', () => {
     expect(created).toHaveLength(0);
     await transcript.fill('');
     await expect(transcript).toBeVisible();
-    await transcript.fill('Edited voice note');
+    const longText = 'Edited voice note: browser checks the API, cache, and database. '.repeat(9).trim();
+    await transcript.fill(longText);
+    await page.getByRole('button', { name: 'Use transcript for diagram' }).click();
+    await expect(page.getByLabel('Diagram request')).toHaveValue(longText);
     await page.getByRole('button', { name: 'Add sticky note' }).click();
-    await expect.poll(() => created).toEqual([expect.objectContaining({ type: 'sticky', text: 'Edited voice note' })]);
+    await expect.poll(() => created).toEqual([expect.objectContaining({ type: 'sticky', text: longText })]);
+    expect(created[0].h).toBeGreaterThan(120);
+    await page.getByRole('checkbox', { name: /I consent to send the prompt/ }).check();
+    await expect(page.getByRole('button', { name: 'Run diagram' })).toBeDisabled();
+    addTestObject(doc, stickyId, created[0]);
+    publish();
+    await page.getByRole('button', { name: 'Run diagram' }).click();
+    await expect.poll(() => submitted).toEqual([{ operation: 'diagram', prompt: longText, consent: true }]);
+    await page.getByRole('button', { name: 'Show diagram on canvas' }).click();
+    await expect(page.getByText('AI job completed with 1 recorded board change.')).toBeVisible();
+    await expect.poll(() => page.locator('canvas').first().evaluate((element: HTMLCanvasElement) =>
+      Array.from(element.getContext('2d')!.getImageData(
+        Math.floor(element.width / 2), Math.floor(element.height / 2), 1, 1,
+      ).data))).toEqual([240, 243, 255, 255]);
+    await page.setViewportSize({ width: 390, height: 640 });
+    await expect.poll(() => page.locator('.review .thread-list').evaluate((element) =>
+      element.scrollWidth <= element.clientWidth)).toBe(true);
+    doc.destroy();
   });
 });
 
@@ -195,6 +235,7 @@ test('ambiguous submission survives reload and retries with the same key and bod
   await expect(page.getByRole('checkbox', { name: /I consent to send the prompt and current board content/ }))
     .not.toBeChecked();
   await expect.poll(() => submissions.length).toBe(1);
+  await page.getByText('Recover an existing job', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Load AI job' })).toBeDisabled();
 
   await page.getByRole('checkbox', { name: /I consent to send the prompt and current board content/ }).check();
@@ -255,7 +296,7 @@ test('cluster recovery preserves selected IDs while board objects arrive later',
   await page.getByRole('button', { name: 'Retry safely with the same request' }).click();
   await expect.poll(() => submissions.length).toBe(2);
   expect(submissions[1]).toEqual(submissions[0]);
-  await expect(page.getByText('This prompt/request is stored on this device until you choose', { exact: false }))
+  await expect(page.getByText('Saved request details', { exact: true }))
     .toBeVisible();
 });
 
@@ -309,6 +350,7 @@ test('another editor can load and undo a known completed AI job', async ({ page,
   });
 
   await openBoard(page, session, session.editor_token);
+  await page.getByText('Recover an existing job', { exact: true }).click();
   await page.getByLabel('Load an AI job ID').fill(jobId);
   await page.getByRole('button', { name: 'Load AI job' }).click();
   await expect(page.getByLabel('AI job ID', { exact: true })).toHaveText(jobId);
