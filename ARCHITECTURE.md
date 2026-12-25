@@ -32,7 +32,7 @@ flowchart LR
   State[("Board storage · Yjs snapshot + updates<br/>Roles, invitations, review records and job receipts")]
   Queue["Cloudflare Queue<br/>Asynchronous AI job references"]
   AI["Cloudflare Workers AI<br/>Llama for facilitation · Whisper for voice"]
-  Judges["Judges · evaluation Worker only"]
+  Judges["Judges · live or local"]
 
   Review <-->|"HTTPS · review and permissions"| Worker
   Canvas <-->|"HTTPS · authorized edits"| Worker
@@ -66,7 +66,7 @@ flowchart LR
 | Voice-to-sticky | Signed-in owners and editors record up to 30 seconds, transcribe on request, and review the result before creating a correctly sized sticky or drafting a diagram prompt. Mirro does not persist the recording. |
 | Load time at 2,000 objects | The [benchmark](./README.md#2000-object-benchmark) measures opening the board through canvas paint. Initial viewport culling and rendering only the first 100 outline rows keep offscreen content out of the first render. |
 | Panning at 2,000 objects | The [viewport filter](./src/client/viewport.ts) updates the render set during the drag. A separate test checks that newly visible objects paint before pointer release; it does not measure initial load or FPS. |
-| Evaluation and deployment | The separate evaluation Worker issues disposable tokens for the four roles and exposes the [exact evaluator endpoints](./README.md#required-evaluator-endpoints). API and browser sessions share the same board path. Production keeps evaluation access disabled. |
+| Evaluation and deployment | The production and local Workers expose the [exact evaluator endpoints](./README.md#required-evaluator-endpoints). Each session creates a new board with four disposable, board-scoped role tokens. API and browser sessions share the same board path. |
 
 ## Data model and ownership
 
@@ -168,7 +168,7 @@ shared board.
 | One Durable Object per board | Provides one authority for roles and persisted edits. Boards are isolated from one another; same-board mutations share that authority rather than spreading writes across independent replicas. |
 | Separate account, review, and object state | D1 serves discovery; board storage keeps authorization, review data and content together. Comments are durable but are not mixed into the Yjs object model. |
 | Bounded inference and explicit consent | AI work is off the edit hot path; text jobs remain asynchronous, while audio is short and on demand. Both models share the same account allowance. Manual edits do not depend on inference. |
-| Separate evaluator deployment | Judges get role-based test logins without OAuth or production data. The production Worker keeps test hooks disabled; the evaluation Worker uses its own Durable Objects, D1 database, and queue. |
+| Board-scoped evaluator access | Judges can test on the live site without OAuth. Tokens apply only to the new test board; they do not grant access to existing boards. Session creation is rate-limited and subject to a persistent environment-wide cap. |
 
 ## Deployment
 
@@ -179,7 +179,7 @@ shared board.
    you're using the Cloudflare account that owns the existing Worker.
 2. For a redeploy, keep the existing `mirro` D1 database, `mirro-ai` queue,
    and default bindings in [wrangler.jsonc](./wrangler.jsonc). Keep
-   `EVAL_ENABLED` set to `false`. For a new deployment only, provision any
+   `EVAL_ENABLED` set to `true` for the competition. For a new deployment only, provision any
    missing database and queue and set the production D1 name and ID.
 3. Check **Settings → Variables and Secrets** on the deployed Worker. Keep
    `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `OAUTH_REDIRECT_URI` if login
@@ -199,12 +199,14 @@ shared board.
 
 5. Open Wrangler's reported URL in a private browser. Sign in with GitHub,
    open an existing board, and confirm that `GET /api/eval/status` returns
-   `404`. To verify voice, transcribe a short clip, edit the draft, add the
+   `204`. Close the board and verify the [test-login flow](./README.md#test-logins).
+   To verify voice, transcribe a short clip, edit the draft, add the
    sticky, and undo it. This uses part of the Workers AI account allowance.
 
-### Evaluation
+### Optional separate evaluation deployment
 
-Provision an independent database and queue with `npx wrangler d1 create
+The live app already supports evaluation; a second deployment is not required.
+For an isolated environment, provision an independent database and queue with `npx wrangler d1 create
 mirro-evaluation` and `npx wrangler queues create mirro-ai-evaluation` if they
 do not already exist. Set the database ID on the `evaluation` binding in
 [wrangler.jsonc](./wrangler.jsonc). Then run:

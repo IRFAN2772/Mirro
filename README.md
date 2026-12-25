@@ -74,16 +74,16 @@ Cloudflare environment variables and secrets, not your local `.env`.
 **Normal users:** Sign in with your own GitHub account at the app URL. Invitations
 grant access to a board, not to all boards in its workspace.
 
-**Judges and automated tests:** Use the isolated evaluation Worker URL supplied
-with the submission, or run the same flow locally. No shared password or GitHub
-account is required. To generate disposable local credentials:
+**Judges and automated tests:** Use the [live app](https://mirro.irfan2772uddin.workers.dev/)
+or run the same flow locally. No shared password or GitHub account is required.
+To generate disposable credentials on the live site:
 
 ```sh
-curl -fsS -X POST http://127.0.0.1:8787/api/eval/session
+curl -fsS -X POST https://mirro.irfan2772uddin.workers.dev/api/eval/session
 ```
 
-Use `curl.exe` in Windows PowerShell if `curl` is an alias. For a hosted run,
-replace `http://127.0.0.1:8787` with the evaluation Worker origin.
+Use `curl.exe` in Windows PowerShell if `curl` is an alias. To run locally,
+replace the live origin with `http://127.0.0.1:8787`.
 
 The response contains `board_id`, `owner_token`, `editor_token`,
 `commenter_token`, and `viewer_token`. Open **Evaluation access → Open
@@ -128,7 +128,7 @@ and `frame`. Service and database cards are styled `rect` objects.
 | Comments | Post in an object's comment thread, browse all object comments from the board feed, and use canvas markers to find discussions. Mention a member and open the referenced object from their in-app notification. |
 | AI facilitator | Cluster selected stickies into labeled themes, turn a prompt into editable shapes and attached connectors, or summarize the board with action items. Jobs show progress, and all three outputs sync as board edits with selective undo. Choose **Show diagram on canvas** to jump to the generated objects. The [AI tests](./test/ai.test.ts) verify all three apply-and-undo paths. |
 | Voice-to-sticky | Signed-in owners and editors can record up to 30 seconds, transcribe, and review or edit the draft. Add a sticky sized to its transcript, or use the transcript as a diagram prompt and review it before sending. The [browser test](./e2e/ai.spec.ts) verifies this flow with simulated audio and mocked transcription. Use a GitHub account, not an evaluator token, for live voice. |
-| Setup, tests, and deployment | Follow the [setup guide](#local-setup), use the [test logins](#test-logins) and [evaluator endpoints](#required-evaluator-endpoints), run the [test suite](#verification), or follow the separate [production and evaluation deployment steps](./ARCHITECTURE.md#deployment). |
+| Setup, tests, and deployment | Follow the [setup guide](#local-setup), use the [test logins](#test-logins) and [evaluator endpoints](#required-evaluator-endpoints), run the [test suite](#verification), or follow the [deployment steps](./ARCHITECTURE.md#deployment). |
 
 ## AI diagram example
 
