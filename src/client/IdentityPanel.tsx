@@ -110,6 +110,7 @@ export function IdentityPanel({
       const created = await response.json() as Board;
       setBoards((current) => [...current, created]);
       setBoardName('');
+      if (user) onOpen(created.id, 'owner', `user:${user.id}`);
     } catch {
       setError('Unable to create the board.');
     } finally {
@@ -154,7 +155,7 @@ export function IdentityPanel({
 
   return (
     <section className="form">
-      <h2>GitHub account</h2>
+      <h2>{user ? 'Your workspaces' : 'Welcome to Mirro'}</h2>
       {invite && inviteRole && (
         <p className="invite">
           Invitation: {inviteRole} access
@@ -172,6 +173,7 @@ export function IdentityPanel({
         <>
           <p className="meta">Signed in as {user.display_name || user.github_login}</p>
           <button type="button" className="text-button" onClick={logout}>Sign out</button>
+          {!workspaces.length && <p>First, create a workspace for your boards.</p>}
           <form onSubmit={createWorkspace} className="form compact">
             <label>New workspace
               <input value={workspaceName} onChange={(event) => setWorkspaceName(event.target.value)} maxLength={100} required />
@@ -191,6 +193,7 @@ export function IdentityPanel({
                 </label>
                 <button disabled={busy}>Create board</button>
               </form>
+              {!boards.length && <p>Create a board to start designing.</p>}
               <ul className="object-list">
                 {boards.map((board) => (
                   <li key={board.id}>

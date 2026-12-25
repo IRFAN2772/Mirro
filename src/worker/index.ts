@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
 import type { Role } from '../shared/identity';
 import {
-  commentLimitError, isObjectInput, maxBoardComments, maxBoardNotifications, maxCommentBytes,
+  commentLimitError, connectorPoints, isObjectInput, maxBoardComments, maxBoardNotifications, maxCommentBytes,
   maxContentRequestBytes, maxNamedVersions, mentionIds, notificationLimitError, readObjects,
   versionLimitError, type BoardComment, type BoardMember, type BoardNotification, type BoardObject,
   type ObjectInput,
@@ -130,10 +130,14 @@ function isRole(value: unknown): value is Role {
 
 function objectIntentInput(input: Record<string, unknown>, patch: boolean): string {
   if (!patch) {
-    return JSON.stringify([
+    const fields = [
       input.type, input.x, input.y, input.w, input.h, input.text,
       input.startId, input.endId, input.frameId,
-    ]);
+    ];
+    if (input.startPoint !== undefined || input.endPoint !== undefined) {
+      fields.push(input.startPoint, input.endPoint);
+    }
+    return JSON.stringify(fields);
   }
   return JSON.stringify(Object.keys(input).sort().map((key) => [key, input[key]]));
 }
@@ -151,12 +155,15 @@ function addObject(doc: Y.Doc, id: string, input: ObjectInput): void {
   if (input.startId) object.set('startId', input.startId);
   if (input.endId) object.set('endId', input.endId);
   if (input.frameId) object.set('frameId', input.frameId);
+  if (input.startPoint) object.set('startPoint', input.startPoint);
+  if (input.endPoint) object.set('endPoint', input.endPoint);
 }
 
 function hasValidReferences(doc: Y.Doc): boolean {
   const objects = readObjects(doc);
   const byId = new Map(objects.map((object) => [object.id, object]));
   for (const object of objects) {
+    if ((object.startPoint || object.endPoint) && object.type !== 'connector') return false;
     for (const id of [object.startId, object.endId]) {
       if (id && (id === object.id || !byId.has(id) || object.type !== 'connector')) return false;
     }
@@ -702,8 +709,33 @@ export class Board extends DurableObject<Env> {
       });
     }
     const objectMatch = url.pathname.match(/^\/objects\/([a-f0-9-]{36})$/);
+    const objectRestore = url.pathname.match(/^\/objects\/([a-f0-9-]{36})\/restore$/);
     if (url.pathname === '/objects' && request.method === 'GET') {
       return Response.json({ objects: readObjects(this.doc) });
+    }
+    if ((objectMatch && request.method === 'DELETE') || (objectRestore && request.method === 'POST')) {
+      if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
+      let value: unknown;
+      try {
+        const body = await readContentRequest(request);
+        if (body.tooLarge) return new Response('Object request exceeds 256 KiB', { status: 413 });
+        value = body.value;
+      } catch (error) {
+        if (error instanceof SyntaxError) return new Response('Invalid JSON', { status: 400 });
+        throw error;
+      }
+      if (!value || typeof value !== 'object' || !('operationId' in value) ||
+        typeof value.operationId !== 'string' ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.operationId)) {
+        return new Response('Invalid deletion operation', { status: 400 });
+      }
+      const expected = 'expected' in value ? value.expected : undefined;
+      if (objectMatch && (!isObjectInput(expected) || !('id' in expected) || expected.id !== objectMatch[1])) {
+        return new Response('Invalid object precondition', { status: 400 });
+      }
+      const id = (objectMatch ?? objectRestore)![1];
+      const operationId = value.operationId;
+      return this.serialize(() => this.setObjectDeleted(id, identity, operationId, !!objectMatch, expected));
     }
     if (
       !(url.pathname === '/objects' && request.method === 'POST') &&
@@ -1329,6 +1361,11 @@ export class Board extends DurableObject<Env> {
           skipped.push(`${change.id}: created object was subsequently edited`);
           continue;
         }
+        if ([...objects].some(([otherId, other]) => otherId !== change.id && other.get('deleted') !== true &&
+          ['startId', 'endId', 'frameId'].some((field) => other.get(field) === change.id))) {
+          skipped.push(`${change.id}: created object is referenced by another object`);
+          continue;
+        }
         object.set('deleted', true);
         object.set('deletion_origin', 'ai-undo');
         markObjectChanged(object, 'deleted');
@@ -1484,6 +1521,11 @@ export class Board extends DurableObject<Env> {
           text.insert(0, target.text);
           markObjectChanged(object, 'text');
         }
+        for (const field of ['startId', 'endId', 'frameId', 'startPoint', 'endPoint'] as const) {
+          if (target[field] === undefined) object.delete(field);
+          else object.set(field, target[field]);
+        }
+        for (const field of ['start_detached_by', 'end_detached_by', 'frame_detached_by']) object.delete(field);
       }
       for (const object of remaining.values()) addObject(candidate, object.id, object);
     });
@@ -1491,6 +1533,84 @@ export class Board extends DurableObject<Env> {
       id: crypto.randomUUID(), version_id: id, actor_id: actor, actor_role: role, created_at: Date.now(),
     };
     return (await this.commit(candidate, { [`restore:${restore.id}`]: restore })) ?? Response.json({ id: restore.id });
+  }
+
+  private async setObjectDeleted(
+    id: string, actor: string, operationId: string, deleted: boolean, expected: unknown,
+  ): Promise<Response> {
+    const role = await this.ctx.storage.get<Role>(actor);
+    if (role !== 'owner' && role !== 'editor') return new Response('Forbidden', { status: 403 });
+    const stored = this.doc.getMap<Y.Map<unknown>>('objects').get(id);
+    const origin = `manual:${actor}:${operationId}`;
+    if (!stored) return new Response('Object not found', { status: 404 });
+    const visible = readObjects(this.doc);
+    const current = visible.find((object) => object.id === id);
+    if (deleted) {
+      if (!current) return new Response('Object not found', { status: 404 });
+      const fields = ['id', 'type', 'x', 'y', 'w', 'h', 'text', 'startId', 'endId', 'frameId',
+        'startPoint', 'endPoint'] as const;
+      if (!expected || typeof expected !== 'object' ||
+        fields.some((field) => JSON.stringify(current[field] ?? null) !==
+          JSON.stringify((expected as Record<string, unknown>)[field] ?? null))) {
+        return new Response('Object changed after selection', { status: 409 });
+      }
+    } else if (stored.get('deleted') !== true || stored.get('deletion_origin') !== origin) {
+      return new Response('Deletion changed after the operation', { status: 409 });
+    }
+    const candidate = new Y.Doc();
+    Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
+    const all = candidate.getMap<Y.Map<unknown>>('objects');
+    const target = all.get(id);
+    if (!target) throw new Error('Stored board object disappeared');
+    const byId = new Map(visible.map((object) => [object.id, object]));
+    candidate.transact(() => {
+      target.set('deleted', deleted);
+      if (deleted) target.set('deletion_origin', origin);
+      else target.delete('deletion_origin');
+      markObjectChanged(target, 'deleted');
+      for (const [otherId, other] of all) {
+        if (otherId === id) continue;
+        if (deleted) {
+          const currentOther = byId.get(otherId);
+          if (!currentOther) continue;
+          if (currentOther.type === 'connector') {
+            const [x1, y1, x2, y2] = connectorPoints(currentOther, byId);
+            for (const [field, point, marker] of [
+              ['startId', { x: x1, y: y1 }, 'start_detached_by'],
+              ['endId', { x: x2, y: y2 }, 'end_detached_by'],
+            ] as const) {
+              if (other.get(field) !== id) continue;
+              other.delete(field);
+              other.set(field === 'startId' ? 'startPoint' : 'endPoint', point);
+              other.set(marker, origin);
+            }
+          }
+          if (other.get('frameId') === id) {
+            other.delete('frameId');
+            other.set('frame_detached_by', origin);
+          }
+        } else {
+          for (const [field, marker, point] of [
+            ['startId', 'start_detached_by', 'startPoint'],
+            ['endId', 'end_detached_by', 'endPoint'],
+            ['frameId', 'frame_detached_by', null],
+          ] as const) {
+            if (other.get(marker) !== origin) continue;
+            if (!other.has(field) &&
+              (field === 'frameId' ? target.get('type') === 'frame' : other.get('type') === 'connector')) {
+              other.set(field, id);
+              if (point) other.delete(point);
+            }
+            other.delete(marker);
+          }
+        }
+      }
+    });
+    if (!hasValidReferences(candidate)) {
+      candidate.destroy();
+      return new Response('Object references changed after deletion', { status: 409 });
+    }
+    return (await this.commit(candidate, {})) ?? Response.json({ id });
   }
 
   private async mutate(
@@ -1596,6 +1716,10 @@ export class Board extends DurableObject<Env> {
       input = merged;
     }
     if (!isObjectInput(input)) return new Response('Invalid object', { status: 400 });
+    const detachedPoints = patch && current?.type === 'connector' && input.type === 'connector' &&
+      (fields.includes('startId') && !input.startId || fields.includes('endId') && !input.endId)
+      ? connectorPoints(current, new Map(readObjects(this.doc).map((object) => [object.id, object])))
+      : undefined;
     const candidate = new Y.Doc();
     Y.applyUpdate(candidate, Y.encodeStateAsUpdate(this.doc));
     candidate.transact(() => {
@@ -1608,6 +1732,9 @@ export class Board extends DurableObject<Env> {
       if (fields.includes('type')) {
         object.set('type', input.type);
         markObjectChanged(object, 'type');
+        if (input.type !== 'connector') {
+          for (const field of ['startPoint', 'endPoint', 'start_detached_by', 'end_detached_by']) object.delete(field);
+        }
       }
       if (fields.includes('x') || fields.includes('y')) {
         object.set('position', { x: input.x, y: input.y });
@@ -1634,8 +1761,16 @@ export class Board extends DurableObject<Env> {
       }
       for (const field of ['startId', 'endId', 'frameId'] as const) {
         if (!fields.includes(field)) continue;
-        if (input[field] === null || input[field] === undefined) object.delete(field);
-        else object.set(field, input[field]);
+        object.delete(field === 'startId' ? 'start_detached_by' : field === 'endId' ? 'end_detached_by' : 'frame_detached_by');
+        if (field !== 'frameId' && input[field]) object.delete(field === 'startId' ? 'startPoint' : 'endPoint');
+        if (input[field] === null || input[field] === undefined) {
+          object.delete(field);
+          if (detachedPoints && field !== 'frameId') {
+            object.set(field === 'startId' ? 'startPoint' : 'endPoint', field === 'startId'
+              ? { x: detachedPoints[0], y: detachedPoints[1] }
+              : { x: detachedPoints[2], y: detachedPoints[3] });
+          }
+        } else object.set(field, input[field]);
       }
       if ((fields.includes('x') || fields.includes('y')) && input.type === 'frame') {
         const dx = input.x - current!.x;
@@ -1911,7 +2046,7 @@ export default {
         headers: { ...Object.fromEntries(response.headers), 'cache-control': 'no-store' },
       });
     }
-    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|auth|members(?:\/[a-f0-9-]{36})?|mention-members|invitations(?:\/[a-f0-9-]{36})?|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/comments)?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
+    const match = url.pathname.match(/^\/api\/boards\/([a-f0-9]{64})\/(sync|auth|members(?:\/[a-f0-9-]{36})?|mention-members|invitations(?:\/[a-f0-9-]{36})?|notifications(?:\/[a-f0-9-]{36}\/read)?|objects(?:\/[a-f0-9-]{36}(?:\/(?:comments|restore))?)?|versions(?:\/[a-f0-9-]{36}(?:\/restore)?)?)$/);
     if (match) {
       const id = boardId(env.BOARDS, match[1]);
       if (!id) return new Response('Not found', { status: 404 });

@@ -25,9 +25,35 @@ export type BoardObject = {
   startId?: string;
   endId?: string;
   frameId?: string;
+  startPoint?: { x: number; y: number };
+  endPoint?: { x: number; y: number };
 };
 
 export type ObjectInput = Omit<BoardObject, 'id'>;
+
+export function connectorPoints(
+  object: BoardObject, objects: Map<string, BoardObject>,
+): [number, number, number, number] {
+  const start = object.startId ? objects.get(object.startId) : undefined;
+  const end = object.endId ? objects.get(object.endId) : undefined;
+  const a = start ? { x: start.x + start.w / 2, y: start.y + start.h / 2 }
+    : object.startPoint ?? { x: object.x, y: object.y };
+  const b = end ? { x: end.x + end.w / 2, y: end.y + end.h / 2 }
+    : object.endPoint ?? { x: object.x + object.w, y: object.y + object.h };
+  const edge = (shape: BoardObject | undefined, from: typeof a, to: typeof a) => {
+    if (!shape) return from;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    if (!dx && !dy) return from;
+    const scale = shape.type === 'ellipse'
+      ? 1 / Math.sqrt((dx / (shape.w / 2)) ** 2 + (dy / (shape.h / 2)) ** 2)
+      : Math.min(dx ? shape.w / 2 / Math.abs(dx) : Infinity, dy ? shape.h / 2 / Math.abs(dy) : Infinity);
+    return { x: from.x + dx * scale, y: from.y + dy * scale };
+  };
+  const first = edge(start, a, b);
+  const last = edge(end, b, a);
+  return [first.x, first.y, last.x, last.y];
+}
 
 export type BoardComment = {
   id: string;
@@ -102,7 +128,13 @@ export function isObjectInput(value: unknown): value is ObjectInput {
     object.h > 0 &&
     typeof object.text === 'string' &&
     ['startId', 'endId', 'frameId'].every((key) =>
-      object[key] === undefined || typeof object[key] === 'string')
+      object[key] === undefined || typeof object[key] === 'string') &&
+    ['startPoint', 'endPoint'].every((key) => {
+      const point = object[key];
+      return point === undefined || (!!point && typeof point === 'object' &&
+        'x' in point && typeof point.x === 'number' && Number.isFinite(point.x) &&
+        'y' in point && typeof point.y === 'number' && Number.isFinite(point.y));
+    })
   );
 }
 
@@ -133,6 +165,8 @@ export function readObjects(doc: Y.Doc): BoardObject[] {
       ...(typeof object.get('startId') === 'string' ? { startId: object.get('startId') as string } : {}),
       ...(typeof object.get('endId') === 'string' ? { endId: object.get('endId') as string } : {}),
       ...(typeof object.get('frameId') === 'string' ? { frameId: object.get('frameId') as string } : {}),
+      ...(object.has('startPoint') ? { startPoint: object.get('startPoint') } : {}),
+      ...(object.has('endPoint') ? { endPoint: object.get('endPoint') } : {}),
     };
     if (!isObjectInput(value)) throw new Error('Invalid stored board object');
     result.push({ ...value, id });

@@ -5,6 +5,160 @@ async function openEvaluationAccess(page: Page, url = '/') {
   await page.getByText('Evaluation access', { exact: true }).click();
 }
 
+test('create and connect a request diagram directly on the canvas', async ({ browser, request }) => {
+  test.slow();
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const editor = await browser.newPage();
+  const viewer = await browser.newPage();
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await openEvaluationAccess(page);
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  await expect(viewer.getByRole('toolbar', { name: 'Canvas tools' })).toHaveCount(0);
+  const canvas = editor.locator('canvas').first();
+  const bounds = await canvas.boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  for (const [x, text] of [[260, 'Web app'], [620, 'API']] as const) {
+    await editor.getByRole('button', { name: 'Rectangle', exact: true }).click();
+    await editor.mouse.click(bounds.x + x, bounds.y + 250);
+    await expect(editor.getByRole('button', { name: 'Select Untitled rect' })).toBeVisible();
+    await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+    await editor.mouse.dblclick(bounds.x + x, bounds.y + 250);
+    await editor.getByLabel('Canvas object text').fill(text);
+    await expect(editor.getByText('Text in input is not saved', { exact: true })).toBeVisible();
+    await editor.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(viewer.getByRole('button', { name: `Select ${text}` })).toBeVisible();
+    await expect(editor.getByRole('button', { name: 'Delete selected object' })).toBeEnabled();
+  }
+  await editor.mouse.dblclick(bounds.x + 260, bounds.y + 250);
+  await editor.getByLabel('Canvas object text').fill('Unsaved draft');
+  await editor.mouse.dblclick(bounds.x + 620, bounds.y + 250);
+  await expect(editor.getByLabel('Canvas object text')).toHaveValue('Unsaved draft');
+  await expect(editor.getByRole('alert')).toContainText('Save or cancel the current text edit first.');
+  await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await editor.getByRole('button', { name: 'Arrow', exact: true }).click();
+  await editor.mouse.click(bounds.x + 260, bounds.y + 250);
+  await expect(editor.getByText('Choose the shape the arrow points to.')).toBeVisible();
+  await editor.mouse.click(bounds.x + 620, bounds.y + 250);
+  await expect(viewer.getByRole('button', { name: 'Select Untitled connector' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Delete selected object' })).toBeEnabled();
+  await editor.mouse.dblclick(bounds.x + 440, bounds.y + 268);
+  await expect(editor.getByLabel('Canvas object text')).toBeVisible({ timeout: 5000 });
+  await editor.getByLabel('Canvas object text').fill('POST /api/login');
+  await editor.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select POST /api/login' })).toBeVisible();
+  await editor.getByRole('button', { name: 'Arrow', exact: true }).click();
+  await editor.mouse.move(bounds.x + 620, bounds.y + 250);
+  await editor.mouse.down();
+  await editor.mouse.move(bounds.x + 260, bounds.y + 250, { steps: 8 });
+  await editor.mouse.up();
+  await expect(viewer.getByRole('button', { name: 'Select Untitled connector' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Delete selected object' })).toBeEnabled();
+  await editor.mouse.dblclick(bounds.x + 440, bounds.y + 232);
+  await expect(editor.getByLabel('Canvas object text')).toBeVisible({ timeout: 5000 });
+  await editor.getByLabel('Canvas object text').fill('200 OK');
+  await editor.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select 200 OK' })).toBeVisible();
+  const list = await request.get(`/api/boards/${session.board_id}/objects`, {
+    headers: { authorization: `Bearer ${session.editor_token}` },
+  });
+  const { objects } = await list.json<{ objects: { id: string; text: string; startId?: string; endId?: string }[] }>();
+  const web = objects.find((object) => object.text === 'Web app');
+  const api = objects.find((object) => object.text === 'API');
+  expect(objects.find((object) => object.text === 'POST /api/login'))
+    .toMatchObject({ startId: web?.id, endId: api?.id });
+  expect(objects.find((object) => object.text === '200 OK'))
+    .toMatchObject({ startId: api?.id, endId: web?.id });
+  if (!web) throw new Error('Web shape was not created');
+  const getWeb = async () => {
+    const result = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const value = await result.json<{ objects: { id: string; x: number; y: number }[] }>();
+    return value.objects.find((object) => object.id === web.id);
+  };
+  await editor.mouse.click(bounds.x + 260, bounds.y + 250);
+  await editor.mouse.move(bounds.x + 260, bounds.y + 250);
+  await editor.mouse.down();
+  await editor.mouse.move(bounds.x + 300, bounds.y + 330, { steps: 8 });
+  await editor.mouse.up();
+  await expect.poll(async () => (await getWeb())?.x).toBe(200);
+  await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await editor.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect.poll(async () => (await getWeb())?.x).toBe(160);
+  await editor.getByRole('button', { name: 'Redo', exact: true }).click();
+  await expect.poll(async () => (await getWeb())?.x).toBe(200);
+  await editor.getByRole('button', { name: 'Delete selected object' }).click();
+  await expect(viewer.getByRole('button', { name: 'Select Web app' })).toHaveCount(0);
+  await expect(viewer.getByRole('button', { name: 'Select POST /api/login' })).toBeVisible();
+  await editor.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select Web app' })).toBeVisible();
+  await expect.poll(async () => {
+    const result = await request.get(`/api/boards/${session.board_id}/objects`, {
+      headers: { authorization: `Bearer ${session.editor_token}` },
+    });
+    const value = await result.json<{ objects: { text: string; startId?: string; endId?: string }[] }>();
+    return value.objects.find((object) => object.text === 'POST /api/login')?.startId;
+  }).toBe(web.id);
+  await editor.getByRole('button', { name: 'Redo', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select Web app' })).toHaveCount(0);
+  await editor.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select Web app' })).toBeVisible();
+  await editor.reload();
+  await expect(editor.getByRole('button', { name: 'Select POST /api/login' })).toBeVisible();
+  await editor.close();
+  await viewer.close();
+});
+
+test('creating a canvas object can be undone and redone', async ({ browser, request }) => {
+  const response = await request.post('/api/eval/session');
+  const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
+  const editor = await browser.newPage();
+  const viewer = await browser.newPage();
+  for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
+    await openEvaluationAccess(page);
+    await page.getByLabel('Board ID').fill(session.board_id);
+    await page.getByLabel('Access token').fill(token);
+    await page.getByRole('button', { name: 'Open board' }).click();
+    await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+  }
+  const bounds = await editor.locator('canvas').first().boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  await editor.getByRole('button', { name: 'Rectangle', exact: true }).click();
+  await editor.mouse.click(bounds.x + 260, bounds.y + 250);
+  await expect(viewer.getByRole('button', { name: 'Select Untitled rect' })).toBeVisible();
+  await expect(editor.getByRole('button', { name: 'Undo', exact: true })).toBeEnabled();
+  await editor.getByRole('button', { name: 'Undo', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select Untitled rect' })).toHaveCount(0);
+  await editor.getByRole('button', { name: 'Redo', exact: true }).click();
+  await expect(viewer.getByRole('button', { name: 'Select Untitled rect' })).toBeVisible();
+  await editor.close();
+  await viewer.close();
+});
+
+test('creating a board opens it immediately', async ({ page }) => {
+  await page.route('**/api/auth/session', (route) => route.fulfill({
+    json: { user: { id: '00000000-0000-4000-8000-000000000001', github_login: 'designer', display_name: null } },
+  }));
+  await page.route('**/api/workspaces', (route) => route.fulfill({
+    json: { workspaces: [{ id: 'workspace', name: 'My workspace' }] },
+  }));
+  await page.route('**/api/workspaces/workspace/boards', (route) => route.fulfill({
+    json: route.request().method() === 'POST'
+      ? { id: 'a'.repeat(64), workspace_id: 'workspace', name: 'My diagram' }
+      : { boards: [] },
+  }));
+  await page.goto('/');
+  await page.getByLabel('New board').fill('My diagram');
+  await page.getByRole('button', { name: 'Create board' }).click();
+  await expect(page.getByRole('heading', { name: 'Live board' })).toBeVisible();
+  await expect(page.getByRole('toolbar', { name: 'Canvas tools' })).toBeVisible();
+});
+
 test('evaluator and browser edits appear live for another viewer', async ({ browser, request }) => {
   const response = await request.post('/api/eval/session');
   expect(response.ok()).toBe(true);
@@ -142,14 +296,15 @@ test('offline changes and the cached board survive a refresh before syncing', as
   await editor.close();
 });
 
-test('pending changes stay isolated when the signed-in identity changes', async ({ browser, request }) => {
+test('pending changes stay isolated when the signed-in identity changes', async ({ browser, request, baseURL }) => {
+  if (!baseURL) throw new Error('The test server URL is not configured');
   const response = await request.post('/api/eval/session');
   const session: { board_id: string; editor_token: string; viewer_token: string } = await response.json();
-  const context = await browser.newContext();
+  const context = await browser.newContext({ baseURL });
   const editor = await context.newPage();
   const viewer = await context.newPage();
   for (const [page, token] of [[editor, session.editor_token], [viewer, session.viewer_token]] as const) {
-    await openEvaluationAccess(page, 'http://127.0.0.1:8787');
+    await openEvaluationAccess(page);
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
@@ -163,7 +318,7 @@ test('pending changes stay isolated when the signed-in identity changes', async 
   await expect(editor.getByRole('alert')).toContainText('access changed or was denied');
   await expect(viewer.getByText('Only the editor can sync this', { exact: true })).toHaveCount(0);
 
-  const restore = await context.request.post('http://127.0.0.1:8787/api/eval/bootstrap', {
+  const restore = await context.request.post('/api/eval/bootstrap', {
     headers: { authorization: `Bearer ${session.editor_token}` },
     data: { board_id: session.board_id },
   });

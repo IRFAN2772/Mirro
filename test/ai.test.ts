@@ -751,6 +751,37 @@ it('applies a diagram through the authoritative board and supports shared undo',
   expect(undone.objects.map((object) => object.text)).toEqual(['Existing context']);
 });
 
+it('keeps an AI-created shape when another editor connects an arrow to it', async () => {
+  const current = await session();
+  const other = await createSticky(current, 'Web app');
+  const { aiEnv, messages } = aiEnvironment({
+    objects: [{ type: 'rect', x: 400, y: 100, w: 240, h: 100, text: 'API' }],
+  });
+  const job = await startAi(current, {
+    operation: 'diagram', prompt: 'Create an API', consent: true,
+  }, aiEnv);
+  await processAiQueueMessage(aiEnv, messages[0]);
+  const generated = (await listObjects(current)).objects.find((object) => object.text === 'API');
+  if (!generated) throw new Error('AI shape was not created');
+  const arrow = await worker.fetch(new Request(`http://mirro.test/api/boards/${current.board_id}/objects`, {
+    method: 'POST', headers: auth(current.editor_token),
+    body: JSON.stringify({
+      type: 'connector', x: 100, y: 100, w: 300, h: 1, text: 'Request', startId: other, endId: generated.id,
+    }),
+  }), env);
+  expect(arrow.ok).toBe(true);
+  const result = await undoAi(current, job.id, aiEnv);
+  expect(result.skipped).toContain(`${generated.id}: created object is referenced by another object`);
+  expect((await listObjects(current)).objects.map((object) => object.text)).toEqual(
+    expect.arrayContaining(['Web app', 'API', 'Request']),
+  );
+  const patch = await worker.fetch(new Request(
+    `http://mirro.test/api/boards/${current.board_id}/objects/${generated.id}`,
+    { method: 'PATCH', headers: auth(current.editor_token), body: JSON.stringify({ text: 'API server' }) },
+  ), env);
+  expect(patch.ok).toBe(true);
+});
+
 it('applies a board summary and action items through Yjs and supports shared undo', async () => {
   const current = await session();
   await createSticky(current, 'Planning');

@@ -11,7 +11,7 @@
     {
       "binding": "DB",
       "database_name": "mirro",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "90a9b41f-dea6-4281-b0d0-4a2776dd43ac",
       "migrations_dir": "migrations"
     }
   ],

@@ -7,6 +7,13 @@ object APIs, pan and zoom, online object selection, text editing, movement and
 resizing, connector attachments, frame membership, per-user undo and redo,
 cursors, and live updates from a per-board Yjs document. Existing-object
 geometry edits are saved locally while offline and replayed after reconnect.
+The canvas toolbar places objects directly, and arrows can be drawn or connected
+between shapes. Double-click an object or arrow to edit its label. Select an
+object and press Delete (or use the Delete button) to remove it; attached
+arrows remain on the board with detached endpoints. Undo and redo cover
+creations, deletions, geometry, and text edits made during the current session.
+Text editing, deletion, and undo require a connection; queued creations and
+geometry changes must sync before deletion or undo.
 Object comments, member mentions, and in-app notifications are also supported.
 Preview cursors and comments show evaluation roles rather than user names.
 Text edits based on the same earlier value merge when disjoint; overlapping
@@ -101,7 +108,7 @@ their active board sockets and subsequent board requests are re-authorized.
 ## Current limitations
 
 This is not yet a production application. Live GitHub OAuth has not been
-verified; multi-selection, object deletion, automatic history checkpoints,
+verified; multi-selection, automatic history checkpoints,
 comment deletion or editing, and exports are not implemented. The preview can
 move and resize existing objects offline. Existing-object geometry changes are
 stored per board and identity, replayed as idempotent partial updates after

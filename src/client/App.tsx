@@ -1,19 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import type Konva from 'konva';
-import { Ellipse, Group, Layer, Line, Rect, Stage, Text, Transformer } from 'react-konva';
+import { Arrow, Ellipse, Group, Layer, Rect, Stage, Text, Transformer } from 'react-konva';
 import * as Y from 'yjs';
 import {
-  commentLimitError, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
+  commentLimitError, connectorPoints, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
   maxContentRequestBytes, notificationLimitError, objectTypes, readObjects, versionLimitError,
-  type BoardComment, type BoardMember, type BoardNotification, type BoardObject,
+  type BoardComment, type BoardMember, type BoardNotification, type BoardObject, type ObjectInput,
 } from '../shared/board';
 import AiPanel from './AiPanel';
 import { IdentityPanel } from './IdentityPanel';
 import { SharePanel } from './SharePanel';
 import { openBoardCache } from './board-cache';
-import { readPending, removePending, savePending, type PendingObject } from './pending';
+import { readPending, removePending, savePending, type PendingGeometry, type PendingObject } from './pending';
 import type { Role } from '../shared/identity';
-import { objectsInViewport } from './viewport';
+import { arrowLayout, objectsInViewport } from './viewport';
 
 type Session = { board: string; role: Role; userId: string };
 type Cursor = { name: Role; x: number; y: number };
@@ -24,8 +24,13 @@ type Geometry = Pick<BoardObject, 'id' | 'x' | 'y' | 'w' | 'h'>;
 type ObjectPatch =
   Partial<Pick<BoardObject, 'type' | 'x' | 'y' | 'w' | 'h' | 'text'>> &
   { startId?: string | null; endId?: string | null; frameId?: string | null };
-type GeometryChange = { id: string; patch: ObjectPatch };
-type UndoEntry = { id: string; before: ObjectPatch; after: ObjectPatch };
+type GeometryChange = { id: string; patch: PendingGeometry };
+type ObjectChange = { id: string; patch: ObjectPatch };
+type UndoEntry =
+  | { kind: 'patch'; id: string; before: ObjectPatch; after: ObjectPatch }
+  | { kind: 'lifecycle'; action: 'create' | 'delete'; object: BoardObject; operationId?: string };
+type Tool = 'select' | BoardObject['type'];
+type TextDraft = { id: string; text: string; base: string };
 
 const oversizedPendingError = 'A saved change exceeds the server size limit. It remains on this device and was not applied.';
 const capacityPendingError = "A saved change would exceed the board's 7 MiB limit. It remains on this device and was not applied.";
@@ -136,15 +141,21 @@ async function fetchHistory(session: Session, signal?: AbortSignal): Promise<His
 }
 
 function BoardShape({
-  object, objects, geometry, selected, editable, onSelect, onInteractionStart, onInteractionEnd,
+  object, objects, geometry, selected, editable, connecting, onSelect, onEditText,
+  onConnectionStart, onConnectionEnd, onInteractionStart, onInteractionMove, onInteractionEnd,
 }: {
   object: BoardObject;
-  objects: BoardObject[];
+  objects: Map<string, BoardObject>;
   geometry?: Geometry;
   selected: boolean;
   editable: boolean;
+  connecting: boolean;
   onSelect: () => void;
+  onEditText: () => void;
+  onConnectionStart: () => void;
+  onConnectionEnd: () => void;
   onInteractionStart: () => void;
+  onInteractionMove: (change: GeometryChange) => void;
   onInteractionEnd: (change: GeometryChange) => void;
 }) {
   const group = useRef<Konva.Group>(null);
@@ -153,14 +164,8 @@ function BoardShape({
   const interactionAnchor = useRef<string | null>(null);
   const { text, type } = object;
   const { x, y, w, h } = geometry ?? object;
-  const start = object.startId ? objects.find((candidate) => candidate.id === object.startId) : undefined;
-  const end = object.endId ? objects.find((candidate) => candidate.id === object.endId) : undefined;
-  const linePoints = [
-    (start ? start.x + start.w / 2 : x) - x,
-    (start ? start.y + start.h / 2 : y) - y,
-    (end ? end.x + end.w / 2 : x + w) - x,
-    (end ? end.y + end.h / 2 : y + h) - y,
-  ];
+  const [x1, y1, x2, y2] = connectorPoints({ ...object, x, y, w, h }, objects);
+  const line = arrowLayout([x1 - x, y1 - y, x2 - x, y2 - y]);
 
   useEffect(() => {
     transformer.current?.nodes(selected && editable && group.current ? [group.current] : []);
@@ -173,12 +178,22 @@ function BoardShape({
         ref={group}
         x={x}
         y={y}
-        draggable={editable}
+        draggable={editable && type !== 'connector'}
         onClick={(event) => { event.cancelBubble = true; onSelect(); }}
         onTap={(event) => { event.cancelBubble = true; onSelect(); }}
+        onDblClick={(event) => { event.cancelBubble = true; onEditText(); }}
+        onDblTap={(event) => { event.cancelBubble = true; onEditText(); }}
+        onMouseDown={(event) => { if (connecting) { event.cancelBubble = true; onConnectionStart(); } }}
+        onTouchStart={(event) => { if (connecting) { event.cancelBubble = true; onConnectionStart(); } }}
+        onMouseUp={(event) => { if (connecting) { event.cancelBubble = true; onConnectionEnd(); } }}
+        onTouchEnd={(event) => { if (connecting) { event.cancelBubble = true; onConnectionEnd(); } }}
         onDragStart={() => {
           interactionStart.current = { id: object.id, x, y, w, h };
           onInteractionStart();
+        }}
+        onDragMove={(event) => {
+          event.cancelBubble = true;
+          onInteractionMove({ id: object.id, patch: { x: event.target.x(), y: event.target.y() } });
         }}
         onDragEnd={(event) => {
           event.cancelBubble = true;
@@ -186,18 +201,27 @@ function BoardShape({
         }}
       >
         {type === 'ellipse' ? (
-          <Ellipse x={w / 2} y={h / 2} radiusX={w / 2} radiusY={h / 2} fill="#e1e8ff" stroke="#6472b5" />
+          <Ellipse x={w / 2} y={h / 2} radiusX={w / 2} radiusY={h / 2} fill="#e1e8ff"
+            stroke={selected && connecting ? '#5148d7' : '#6472b5'} strokeWidth={selected && connecting ? 3 : 1} />
         ) : type === 'connector' ? (
-          <Line points={linePoints} stroke="#495278" strokeWidth={2} hitStrokeWidth={12} />
+          <Arrow points={line.points} bezier stroke="#495278" fill="#495278" strokeWidth={2}
+            pointerLength={10} pointerWidth={8} hitStrokeWidth={12} />
         ) : type !== 'text' ? (
           <Rect width={w} height={h}
             fill={type === 'sticky' ? '#fff1aa' : '#f0f3ff'} opacity={type === 'frame' ? 0.12 : 1}
-            stroke="#a8aed0" dash={type === 'frame' ? [6, 4] : undefined} cornerRadius={4} />
-        ) : null}
+            stroke={selected && connecting ? '#5148d7' : '#a8aed0'} strokeWidth={selected && connecting ? 3 : 1}
+            dash={type === 'frame' ? [6, 4] : undefined} cornerRadius={4} />
+        ) : <Rect width={w} height={h} fill="rgba(0,0,0,0.001)"
+          stroke={selected && connecting ? '#5148d7' : undefined} />}
         {type === 'frame' && <Rect width={w} height={28} fill="#dfe4ff" />}
-        <Text x={10} y={10} width={Math.max(w - 20, 1)} text={text} fontSize={15} fill="#202640" />
+        <Text
+          x={type === 'connector' ? line.labelX : 10}
+          y={type === 'connector' ? line.labelY : 10}
+          width={type === 'connector' ? 120 : Math.max(w - 20, 1)}
+          text={text} fontSize={15} fill="#202640"
+        />
       </Group>
-      {selected && editable && (
+      {selected && editable && type !== 'connector' && (
         <Transformer
           ref={transformer}
           rotateEnabled={false}
@@ -245,7 +269,8 @@ export function App() {
   const [token, setToken] = useState('');
   const [session, setSession] = useState<Session | null>(null);
   const [objects, setObjects] = useState<BoardObject[]>([]);
-  const [pendingGeometry, setPendingGeometry] = useState<GeometryChange | null>(null);
+  const [pendingGeometry, setPendingGeometry] = useState<ObjectChange | null>(null);
+  const [dragPreview, setDragPreview] = useState<GeometryChange | null>(null);
   const [cursors, setCursors] = useState<Record<string, Cursor>>({});
   const [pending, setPending] = useState<PendingObject[]>([]);
   const [history, setHistory] = useState<History>({ versions: [], restores: [] });
@@ -260,10 +285,14 @@ export function App() {
   const [error, setError] = useState('');
   const [objectText, setObjectText] = useState('');
   const [objectType, setObjectType] = useState<BoardObject['type']>('sticky');
+  const [tool, setTool] = useState<Tool>('select');
+  const [connectorStart, setConnectorStart] = useState<string | null>(null);
+  const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedText, setSelectedText] = useState('');
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const [redoStack, setRedoStack] = useState<UndoEntry[]>([]);
+  const [lifecycleBusy, setLifecycleBusy] = useState(false);
   const [comments, setComments] = useState<BoardComment[]>([]);
   const [commentText, setCommentText] = useState('');
   const [commentsBusy, setCommentsBusy] = useState(false);
@@ -278,7 +307,9 @@ export function App() {
   const lastCursor = useRef(0);
   const rejectedPending = useRef(new Map<string, string>());
   const objectsRef = useRef<BoardObject[]>([]);
-  const pendingGeometryRef = useRef<GeometryChange | null>(null);
+  const pendingGeometryRef = useRef<ObjectChange | null>(null);
+  const lifecycleBusyRef = useRef(false);
+  const localCreations = useRef(new Set<string>());
   const textEditingId = useRef<string | null>(null);
   const textDirty = useRef(false);
   const textBase = useRef('');
@@ -290,6 +321,7 @@ export function App() {
       textEditingId.current = selectedId;
       textDirty.current = false;
       textDraftRevision.current++;
+      textBase.current = selected?.text ?? '';
       setSelectedText(selected?.text ?? '');
     } else if (!textDirty.current) {
       textDraftRevision.current++;
@@ -558,6 +590,15 @@ export function App() {
     if (!confirmed.length) return;
     try {
       confirmed.forEach((item) => removePending(session, item.id));
+      const created = confirmed.flatMap((item) => {
+        if (!localCreations.current.delete(item.id)) return [];
+        const object = objects.find((candidate) => candidate.id === item.id);
+        return object ? [{ kind: 'lifecycle', action: 'create', object } satisfies UndoEntry] : [];
+      });
+      if (created.length) {
+        setUndoStack((stack) => [...stack, ...created].slice(-50));
+        setRedoStack([]);
+      }
       setPending(readPending(session));
       setError((message) => message.startsWith('Unable to sync pending changes.') ||
         message === accessPendingError ? '' : message);
@@ -775,32 +816,40 @@ export function App() {
     }
   }
 
-  function addObject(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!session || !localReady || !objectText.trim()) return;
+  function createObject(input: ObjectInput): string | null {
+    if (!session || !localReady || (session.role !== 'owner' && session.role !== 'editor')) return null;
     setError('');
     try {
       const item: PendingObject = {
         kind: 'create',
         id: crypto.randomUUID(),
-        input: {
-          type: objectType, x: 80 + (objects.length + pending.length) * 20,
-          y: 80 + (objects.length + pending.length) * 20, w: 200, h: 120, text: objectText.trim(),
-        },
+        input,
         sent: false,
         createdAt: Math.max(Date.now(), ...pending.map((change) => change.createdAt + 1)),
       };
       if (new TextEncoder().encode(JSON.stringify(item.input)).byteLength > maxContentRequestBytes) {
         setError('This object exceeds the 256 KiB limit. Your text remains in the input.');
-        return;
+        return null;
       }
       savePending(session, item);
+      localCreations.current.add(item.id);
       setPending((current) => [...current, item]);
-      setObjectText('');
+      return item.id;
     } catch (cause) {
       console.error('Unable to save a local change', cause);
       setError('Unable to save this change locally. Your text remains in the input.');
+      return null;
     }
+  }
+
+  function addObject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!objectText.trim()) return;
+    const id = createObject({
+      type: objectType, x: 80 + (objects.length + pending.length) * 20,
+      y: 80 + (objects.length + pending.length) * 20, w: 200, h: 120, text: objectText.trim(),
+    });
+    if (id) setObjectText('');
   }
 
   async function commitObjectPatch(
@@ -814,7 +863,7 @@ export function App() {
       setError('Existing objects can only be edited while connected. Reconnect before editing them.');
       return false;
     }
-    if (pendingGeometryRef.current) return false;
+    if (pendingGeometryRef.current || lifecycleBusyRef.current) return false;
     const normalize = (value: unknown) => value ?? null;
     const unchanged = Object.entries(patch).every(([field, value]) =>
       normalize(current[field as keyof BoardObject]) === normalize(value));
@@ -862,7 +911,7 @@ export function App() {
             setSelectedText(currentText);
           }
         }
-        setUndoStack((stack) => [...stack.slice(-49), { id, before, after: patch }]);
+        setUndoStack((stack) => [...stack.slice(-49), { kind: 'patch', id, before, after: patch }]);
         setRedoStack([]);
       }
       if (pendingGeometryRef.current === change) {
@@ -889,6 +938,7 @@ export function App() {
     try {
       removePending(session, id);
       rejectedPending.current.delete(id);
+      localCreations.current.delete(id);
       setPending(readPending(session));
       setError('');
     } catch (cause) {
@@ -899,7 +949,9 @@ export function App() {
 
   function commitGeometry(change: GeometryChange) {
     setInteracting(false);
-    if (!session || !localReady || session.role === 'commenter' || session.role === 'viewer') return;
+    setDragPreview(null);
+    if (!session || !localReady || lifecycleBusyRef.current ||
+      session.role === 'commenter' || session.role === 'viewer') return;
     const current = applyPendingObjects(objects, pending).find((object) => object.id === change.id);
     if (!current) {
       setError('This object is not yet confirmed by the server and cannot be edited.');
@@ -919,24 +971,100 @@ export function App() {
       };
       savePending(session, item);
       setPending((current) => [...current, item]);
+      const before = Object.fromEntries(Object.keys(change.patch).map((field) =>
+        [field, current[field as keyof BoardObject] ?? null])) as ObjectPatch;
+      setUndoStack((stack) => [...stack.slice(-49), {
+        kind: 'patch', id: change.id, before, after: change.patch,
+      }]);
+      setRedoStack([]);
     } catch (cause) {
       console.error('Unable to save object change locally', cause);
       setError('Unable to save this object change locally. Reconnect and try again.');
     }
   }
 
+  async function setDeleted(object: BoardObject, deleted: boolean, operationId: string): Promise<boolean> {
+    if (!session || lifecycleBusyRef.current || pendingGeometryRef.current || pending.length) return false;
+    if (status !== 'Connected' || !navigator.onLine) {
+      setError('Reconnect and sync pending changes before deleting or restoring an object.');
+      return false;
+    }
+    lifecycleBusyRef.current = true;
+    setLifecycleBusy(true);
+    setError('');
+    try {
+      const response = await fetch(`/api/boards/${session.board}/objects/${object.id}${deleted ? '' : '/restore'}`, {
+        method: deleted ? 'DELETE' : 'POST',
+        headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
+        body: JSON.stringify({ operationId, ...(deleted ? { expected: object } : {}) }),
+      });
+      if (response.status === 409) throw new Error('This object or its connections changed, so the action was not applied.');
+      if (!response.ok) throw new Error(`The object action was rejected (HTTP ${response.status}).`);
+      const result: unknown = await response.json();
+      if (!result || typeof result !== 'object' || !('id' in result) || result.id !== object.id) {
+        throw new Error('Invalid object action acknowledgement');
+      }
+      return true;
+    } catch (cause) {
+      console.error('Unable to confirm object action', cause);
+      setError(cause instanceof Error && (cause.message.startsWith('This object') ||
+        cause.message.startsWith('The object action')) ? cause.message :
+        'Could not confirm the object action. Refresh the board before retrying.');
+      return false;
+    } finally {
+      lifecycleBusyRef.current = false;
+      setLifecycleBusy(false);
+    }
+  }
+
+  async function deleteSelected() {
+    const object = objects.find((item) => item.id === selectedId);
+    if (!object || !session || (session.role !== 'owner' && session.role !== 'editor')) return;
+    if (pending.length) { setError('Wait for pending changes to sync before deleting an object.'); return; }
+    if (textDirty.current && textEditingId.current === object.id) {
+      setError('Save the object text before deleting it.');
+      return;
+    }
+    const operationId = crypto.randomUUID();
+    if (!await setDeleted(object, true, operationId)) return;
+    setSelectedId((id) => id === object.id ? null : id);
+    setTextDraft((draft) => draft?.id === object.id ? null : draft);
+    setUndoStack((stack) => [...stack.slice(-49), { kind: 'lifecycle', action: 'delete', object, operationId }]);
+    setRedoStack([]);
+  }
+
   async function undo() {
     const entry = undoStack.at(-1);
-    if (!entry || !await commitObjectPatch(entry.id, entry.before, entry.after, false)) return;
+    if (!entry || pending.length) return;
+    let result: UndoEntry = entry;
+    if (entry.kind === 'patch') {
+      if (!await commitObjectPatch(entry.id, entry.before, entry.after, false)) return;
+    } else if (entry.action === 'create') {
+      const operationId = crypto.randomUUID();
+      if (!await setDeleted(entry.object, true, operationId)) return;
+      result = { ...entry, operationId };
+    } else {
+      if (!entry.operationId || !await setDeleted(entry.object, false, entry.operationId)) return;
+    }
     setUndoStack((stack) => stack.slice(0, -1));
-    setRedoStack((stack) => [...stack, entry]);
+    setRedoStack((stack) => [...stack, result]);
   }
 
   async function redo() {
     const entry = redoStack.at(-1);
-    if (!entry || !await commitObjectPatch(entry.id, entry.after, entry.before, false)) return;
+    if (!entry || pending.length) return;
+    let result: UndoEntry = entry;
+    if (entry.kind === 'patch') {
+      if (!await commitObjectPatch(entry.id, entry.after, entry.before, false)) return;
+    } else if (entry.action === 'delete') {
+      const operationId = crypto.randomUUID();
+      if (!await setDeleted(entry.object, true, operationId)) return;
+      result = { ...entry, operationId };
+    } else {
+      if (!entry.operationId || !await setDeleted(entry.object, false, entry.operationId)) return;
+    }
     setRedoStack((stack) => stack.slice(0, -1));
-    setUndoStack((stack) => [...stack, entry]);
+    setUndoStack((stack) => [...stack, result]);
   }
 
   useEffect(() => {
@@ -944,6 +1072,11 @@ export function App() {
       const target = event.target;
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ||
         (target instanceof HTMLElement && target.isContentEditable)) return;
+      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedId && !textDraft) {
+        event.preventDefault();
+        void deleteSelected();
+        return;
+      }
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'z') return;
       event.preventDefault();
       if (event.shiftKey) void redo();
@@ -954,9 +1087,12 @@ export function App() {
   });
 
   function closeBoard() {
+    if (lifecycleBusyRef.current || pendingGeometryRef.current) return;
     const warnings = [
       pending.length ? 'Pending changes will remain on this device for this identity.' : '',
       objectText.trim() ? 'Text in the input is not saved and will be lost.' : '',
+      textDraft && textDraft.text !== textDraft.base ? 'The canvas text draft is not saved and will be lost.' : '',
+      textDirty.current ? 'The selected object text is not saved and will be lost.' : '',
     ].filter(Boolean);
     if (warnings.length && !window.confirm(`${warnings.join(' ')} Close the board?`)) return;
     try {
@@ -974,6 +1110,7 @@ export function App() {
     setCursors({});
     setPending([]);
     rejectedPending.current.clear();
+    localCreations.current.clear();
     setObjectText('');
     setHistory({ versions: [], restores: [] });
     setHistoryError('');
@@ -993,6 +1130,10 @@ export function App() {
     setCommentsBusy(false);
     setCommentsError('');
     setInteracting(false);
+    setDragPreview(null);
+    setTool('select');
+    setConnectorStart(null);
+    setTextDraft(null);
   }
 
   async function refreshHistory() {
@@ -1185,13 +1326,56 @@ export function App() {
   }
 
   const savedIds = new Set(objects.map((object) => object.id));
-  const visibleObjects = applyPendingObjects(objects, pending);
+  const visibleObjects = applyPendingObjects(objects, pending).map((object) =>
+    dragPreview?.id === object.id ? { ...object, ...dragPreview.patch } : object);
+  const objectsById = new Map(visibleObjects.map((object) => [object.id, object]));
   const selectedObject = visibleObjects.find((object) => object.id === selectedId);
   const selectedGeometry = selectedObject;
   const canEditObjects = session?.role === 'owner' || session?.role === 'editor';
   const width = Math.max(size.width - 320, 320);
   const height = Math.max(size.height - 76, 320);
-  const canvasObjects = objectsInViewport(visibleObjects, viewport, width, height);
+  const layerOrder = (object: BoardObject) => object.type === 'frame' ? 0 : object.type === 'connector' ? 1 : 2;
+  const canvasObjects = objectsInViewport(visibleObjects, viewport, width, height)
+    .sort((a, b) => layerOrder(a) - layerOrder(b));
+  const editingObject = textDraft ? objectsById.get(textDraft.id) : undefined;
+  const editingPoints = editingObject?.type === 'connector' ? connectorPoints(editingObject, objectsById) : undefined;
+  const editingLine = editingPoints ? arrowLayout(editingPoints) : undefined;
+  const unsavedText = !!objectText.trim() || !!(textDraft && textDraft.text !== textDraft.base) || textDirty.current;
+  function startConnection(object: BoardObject) {
+    if (connectorStart) return;
+    if (!savedIds.has(object.id) || object.type === 'connector') {
+      setError('Choose a saved shape to connect.');
+      return;
+    }
+    setConnectorStart(object.id);
+    setError('');
+  }
+  function finishConnection(object: BoardObject) {
+    if (!connectorStart || connectorStart === object.id) return;
+    if (!savedIds.has(object.id) || object.type === 'connector') {
+      setError('Choose a saved shape to connect.');
+      return;
+    }
+    const start = objectsById.get(connectorStart);
+    if (!start) {
+      setConnectorStart(null);
+      setError('The starting shape is no longer available.');
+      return;
+    }
+    const x = start.x + start.w / 2;
+    const y = start.y + start.h / 2;
+    const id = createObject({
+      type: 'connector', x, y,
+      w: Math.max(1, Math.abs(object.x + object.w / 2 - x)),
+      h: Math.max(1, Math.abs(object.y + object.h / 2 - y)),
+      text: '', startId: start.id, endId: object.id,
+    });
+    if (id) {
+      setSelectedId(id);
+      setConnectorStart(null);
+      setTool('select');
+    }
+  }
   function zoom(factor: number, point: { x: number; y: number }) {
     setViewport((current) => {
       const scale = Math.max(0.1, Math.min(8, current.scale * factor));
@@ -1217,7 +1401,7 @@ export function App() {
     <main className="app">
       <aside className="sidebar">
         <div className="brand"><span className="mark">M</span><div><strong>Mirro</strong><small>Collaborative whiteboard</small></div></div>
-        <div className="section-label">ACCOUNT & EVALUATION PREVIEW</div>
+        <div className="section-label">{session ? 'BOARD' : 'GET STARTED'}</div>
         {!session ? (
           <>
             <IdentityPanel onOpen={openAccountBoard} />
@@ -1236,23 +1420,15 @@ export function App() {
           <>
             <h1>Live board</h1>
             <p className="meta">{session.role} access</p>
-            <button type="button" onClick={closeBoard} disabled={historyBusy || !!pendingGeometry}>Close board</button>
-            {session.role === 'owner' && <SharePanel board={session.board} />}
+            <button type="button" onClick={closeBoard} disabled={historyBusy || !!pendingGeometry || lifecycleBusy}>Close board</button>
+            {session.role === 'owner' && <details><summary>Share board</summary><SharePanel board={session.board} /></details>}
             {sessionSaved && serviceWorkerReady && cacheReady && localReady && <p>Offline ready</p>}
             {(session.role === 'owner' || session.role === 'editor') && (
-              <form onSubmit={addObject} className="form">
-                <label>Object type<select value={objectType} onChange={(event) => {
-                  const selected = objectTypes.find((type) => type === event.target.value);
-                  if (selected) setObjectType(selected);
-                }}>
-                  {objectTypes.map((type) => <option key={type} value={type}>{type}</option>)}
-                </select></label>
-                <label>New {objectType}<input value={objectText} onChange={(event) => setObjectText(event.target.value)} required /></label>
-                <button type="submit" disabled={!localReady}>Add {objectType}</button>
+              <>
                 {localReady && <p role="status">{pending.length
                   ? `${pending.length} ${pending.length === 1 ? 'change' : 'changes'} saved locally`
-                  : objectText.trim() ? 'Text in input is not saved' : 'All changes saved'}</p>}
-                {localReady && pending.length > 0 && objectText.trim() && <p>Text in input is not saved</p>}
+                  : unsavedText ? 'Text in input is not saved' : 'All changes saved'}</p>}
+                {localReady && pending.length > 0 && unsavedText && <p>Text in input is not saved</p>}
                 {pending.some((change) => change.sent) && <p>Waiting for board confirmation</p>}
                 {pending.filter((change) => rejectedPending.current.has(change.id)).map((change) => (
                   <div key={change.id}>
@@ -1260,7 +1436,7 @@ export function App() {
                     <button type="button" onClick={() => discardPending(change.id)}>Discard saved change</button>
                   </div>
                 ))}
-              </form>
+              </>
             )}
             {canEditObjects && status === 'Offline' && (
               <p className="edit-warning">Move and resize changes are saved on this device until reconnect.</p>
@@ -1460,6 +1636,19 @@ export function App() {
               <button type="button" disabled={status !== 'Connected' || historyBusy} onClick={() => void refreshHistory()}>Refresh history</button>
               {historyError && <p className="error" aria-live="polite">{historyError}</p>}
             </section>
+            {canEditObjects && (
+              <form onSubmit={addObject} className="form">
+                <h2>Add using a form</h2>
+                <label>Object type<select value={objectType} onChange={(event) => {
+                  const selected = objectTypes.find((type) => type === event.target.value);
+                  if (selected) setObjectType(selected);
+                }}>
+                  {objectTypes.map((type) => <option key={type} value={type}>{type}</option>)}
+                </select></label>
+                <label>New {objectType}<input value={objectText} onChange={(event) => setObjectText(event.target.value)} required /></label>
+                <button type="submit" disabled={!localReady}>Add {objectType}</button>
+              </form>
+            )}
           </>
         )}
         {error && <p className="error" role="alert">{error}</p>}
@@ -1471,9 +1660,13 @@ export function App() {
           {session ? (
             <div className="viewport-controls">
               <button type="button" aria-label="Undo" onClick={() => void undo()}
-                disabled={!canEditObjects || !undoStack.length || !!pendingGeometry}>↶</button>
+                disabled={!canEditObjects || !undoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}>↶</button>
               <button type="button" aria-label="Redo" onClick={() => void redo()}
-                disabled={!canEditObjects || !redoStack.length || !!pendingGeometry}>↷</button>
+                disabled={!canEditObjects || !redoStack.length || !!pendingGeometry || lifecycleBusy || !!pending.length}>↷</button>
+              {canEditObjects && <button type="button" aria-label="Delete selected object" title="Delete selected object"
+                disabled={!selectedObject || !savedIds.has(selectedObject.id) || !!pending.length ||
+                  !!pendingGeometry || lifecycleBusy || !!textDraft}
+                onClick={() => void deleteSelected()}>Delete</button>}
               <button type="button" aria-label="Zoom out" onClick={() => zoom(0.8, { x: width / 2, y: height / 2 })}>-</button>
               <output aria-label="Zoom level">{Math.round(viewport.scale * 100)}%</output>
               <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25, { x: width / 2, y: height / 2 })}>+</button>
@@ -1481,6 +1674,34 @@ export function App() {
           ) : <span className="badge">EARLY PREVIEW</span>}
         </header>
         {session ? (
+          <>
+          {canEditObjects && (
+            <div className="canvas-toolbar" role="toolbar" aria-label="Canvas tools">
+              {([
+                ['select', 'Select', '↖'],
+                ['sticky', 'Sticky note', '▧'],
+                ['rect', 'Rectangle', '▭'],
+                ['ellipse', 'Ellipse', '◯'],
+                ['text', 'Text', 'T'],
+                ['connector', 'Arrow', '↗'],
+                ['frame', 'Frame', '▣'],
+              ] as const).map(([value, label, icon]) => (
+                <button key={value} type="button" aria-label={label} title={label}
+                  aria-pressed={tool === value} disabled={!localReady || lifecycleBusy}
+                  onClick={() => { setTool(value); setConnectorStart(null); setError(''); }}>
+                  <span aria-hidden="true">{icon}</span><small>{label}</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {canEditObjects && (
+            <p className="canvas-hint" role="status">
+              {tool === 'connector'
+                ? connectorStart ? 'Choose the shape the arrow points to.' : 'Choose the shape the arrow starts from.'
+                : tool === 'select' ? 'Double-click an object to edit its text.'
+                  : 'Click the canvas to place an object.'}
+            </p>
+          )}
           <Stage
             width={width}
             height={height}
@@ -1488,9 +1709,23 @@ export function App() {
             y={viewport.y}
             scaleX={viewport.scale}
             scaleY={viewport.scale}
-            draggable={!interacting}
+            draggable={!interacting && tool === 'select'}
             onMouseDown={(event) => {
-              if (event.target === event.target.getStage()) setSelectedId(null);
+              const stage = event.target.getStage();
+              if (!stage || event.target !== stage) return;
+              if (tool === 'select') {
+                setSelectedId(null);
+              } else if (tool !== 'connector' && canEditObjects) {
+                const point = stage.getPointerPosition();
+                if (!point) return;
+                const w = tool === 'text' ? 200 : tool === 'frame' ? 400 : 200;
+                const h = tool === 'text' ? 60 : tool === 'frame' ? 240 : 120;
+                const id = createObject({
+                  type: tool, x: (point.x - stage.x()) / stage.scaleX() - w / 2,
+                  y: (point.y - stage.y()) / stage.scaleY() - h / 2, w, h, text: '',
+                });
+                if (id) { setSelectedId(id); setTool('select'); }
+              }
             }}
             onMouseMove={(event) => {
               const now = performance.now();
@@ -1517,23 +1752,66 @@ export function App() {
           >
             <Layer>
               {canvasObjects.map((object) => {
-                const confirmed = savedIds.has(object.id);
+                const confirmed = savedIds.has(object.id) &&
+                  !pending.some((change) => change.kind === 'create' && change.id === object.id);
                 return (
                   <BoardShape
                     key={object.id}
                     object={object}
-                    objects={visibleObjects}
+                    objects={objectsById}
                     geometry={{ ...object, ...(pendingGeometry?.id === object.id ? pendingGeometry.patch : {}) }}
-                    selected={selectedId === object.id}
-                    editable={!!canEditObjects && confirmed}
-                    onSelect={() => setSelectedId(object.id)}
+                    selected={tool === 'connector' ? connectorStart === object.id : selectedId === object.id}
+                    editable={!!canEditObjects && confirmed && tool === 'select' && !lifecycleBusy}
+                    connecting={tool === 'connector' && !!canEditObjects}
+                    onSelect={() => { if (tool === 'select') setSelectedId(object.id); }}
+                    onConnectionStart={() => startConnection(object)}
+                    onConnectionEnd={() => finishConnection(object)}
+                    onEditText={() => {
+                      if (tool !== 'select' || !canEditObjects) return;
+                      if (textDraft) { setError('Save or cancel the current text edit first.'); return; }
+                      if (!confirmed) { setError('Wait for this object to finish syncing before editing text.'); return; }
+                      setSelectedId(object.id);
+                      setTextDraft({ id: object.id, text: object.text, base: object.text });
+                    }}
                     onInteractionStart={() => setInteracting(true)}
+                    onInteractionMove={setDragPreview}
                     onInteractionEnd={(change) => void commitGeometry(change)}
                   />
                 );
               })}
             </Layer>
           </Stage>
+          {textDraft && editingObject && (
+            <form className="canvas-editor" aria-label="Edit canvas text"
+              style={{
+                left: viewport.x + (editingLine ? editingLine.labelX : editingObject.x) * viewport.scale,
+                top: 76 + viewport.y + (editingLine ? editingLine.labelY : editingObject.y) * viewport.scale,
+              }}
+              onSubmit={(event) => {
+                event.preventDefault();
+                const draft = textDraft;
+                if (draft.text === draft.base) { setTextDraft(null); return; }
+                void commitObjectPatch(draft.id, { text: draft.text }, undefined, true, draft.base)
+                  .then((saved) => { if (saved) setTextDraft((current) => current === draft ? null : current); });
+              }}>
+              <textarea aria-label="Canvas object text" autoFocus value={textDraft.text}
+                onChange={(event) => setTextDraft({ ...textDraft, text: event.target.value })}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') { event.preventDefault(); setTextDraft(null); }
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }} />
+              <div><button type="submit" disabled={!!pendingGeometry}>Save</button>
+                <button type="button" onClick={() => setTextDraft(null)}>Cancel</button></div>
+            </form>
+          )}
+          {textDraft && !editingObject && <p className="canvas-draft-warning" role="alert">
+            This object is no longer available. Your text draft is: {textDraft.text}
+            <button type="button" onClick={() => setTextDraft(null)}>Dismiss</button>
+          </p>}
+          </>
         ) : <div className="empty"><div className="empty-icon">✦</div><h2>Make room to think.</h2><p>Your board will appear here once connected.</p></div>}
         {Object.entries(cursors).map(([id, cursor]) => (
           <div

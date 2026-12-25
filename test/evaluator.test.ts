@@ -3,6 +3,7 @@ import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { beforeEach, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import worker from '../src/worker';
+import { connectorPoints, type BoardObject } from '../src/shared/board';
 
 beforeEach(async () => {
   const quota = env.BOARDS.get(
@@ -65,6 +66,111 @@ it('lets an editor create a sticky that a viewer can read', async () => {
   expect(await list.json()).toEqual({
     objects: [{ id, type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Hello' }],
   });
+});
+
+it('deletes and restores a shape without losing or overwriting connector attachments', async () => {
+  const session = await (await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST',
+  })).json<{ board_id: string; owner_token: string; editor_token: string; viewer_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const editor = { authorization: `Bearer ${session.editor_token}` };
+  const owner = { authorization: `Bearer ${session.owner_token}` };
+  const viewer = { authorization: `Bearer ${session.viewer_token}` };
+  const create = async (input: object) => (await (await exports.default.fetch(endpoint, {
+    method: 'POST', headers: editor, body: JSON.stringify(input),
+  })).json<{ id: string }>()).id;
+  const start = await create({ type: 'rect', x: 100, y: 100, w: 100, h: 50, text: 'Web' });
+  const end = await create({ type: 'rect', x: 400, y: 100, w: 100, h: 50, text: 'API' });
+  const arrow = await create({
+    type: 'connector', x: 150, y: 125, w: 300, h: 1, text: 'Request', startId: start, endId: end,
+  });
+  const list = async () => (await (await exports.default.fetch(endpoint, { headers: editor }))
+    .json<{ objects: BoardObject[] }>()).objects;
+  const before = await list();
+  const version = await (await exports.default.fetch(
+    `http://mirro.test/api/boards/${session.board_id}/versions`,
+    { method: 'POST', headers: editor, body: JSON.stringify({ name: 'Before deletion' }) },
+  )).json<{ id: string }>();
+  const original = before.find((object) => object.id === start)!;
+  const arrowBefore = before.find((object) => object.id === arrow)!;
+  const points = connectorPoints(arrowBefore, new Map(before.map((object) => [object.id, object])));
+  const operationId = crypto.randomUUID();
+  const deletion = { operationId, expected: original };
+  expect((await exports.default.fetch(`${endpoint}/${start}`, {
+    method: 'DELETE', headers: viewer, body: JSON.stringify(deletion),
+  })).status).toBe(403);
+  expect((await exports.default.fetch(`${endpoint}/${start}`, {
+    method: 'DELETE', headers: editor,
+    body: JSON.stringify({ ...deletion, expected: { ...original, text: 'stale' } }),
+  })).status).toBe(409);
+  expect((await exports.default.fetch(`${endpoint}/${start}`, {
+    method: 'DELETE', headers: editor, body: JSON.stringify(deletion),
+  })).ok).toBe(true);
+  const after = await list();
+  expect(after.some((object) => object.id === start)).toBe(false);
+  const detached = after.find((object) => object.id === arrow)!;
+  expect(detached.startId).toBeUndefined();
+  expect(connectorPoints(detached, new Map(after.map((object) => [object.id, object])))).toEqual(points);
+  expect((await exports.default.fetch(`${endpoint}/${start}/restore`, {
+    method: 'POST', headers: owner, body: JSON.stringify({ operationId }),
+  })).status).toBe(409);
+  expect((await exports.default.fetch(`${endpoint}/${start}/restore`, {
+    method: 'POST', headers: editor, body: JSON.stringify({ operationId }),
+  })).ok).toBe(true);
+  expect((await list()).find((object) => object.id === arrow)).toMatchObject({ startId: start, endId: end });
+
+  const operationId2 = crypto.randomUUID();
+  expect((await exports.default.fetch(`${endpoint}/${start}`, {
+    method: 'DELETE', headers: editor, body: JSON.stringify({ operationId: operationId2, expected: original }),
+  })).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${arrow}`, {
+    method: 'PATCH', headers: owner, body: JSON.stringify({ startId: end }),
+  })).ok).toBe(true);
+  expect((await exports.default.fetch(`${endpoint}/${start}/restore`, {
+    method: 'POST', headers: editor, body: JSON.stringify({ operationId: operationId2 }),
+  })).ok).toBe(true);
+  expect((await list()).find((object) => object.id === arrow)?.startId).toBe(end);
+  expect((await exports.default.fetch(
+    `http://mirro.test/api/boards/${session.board_id}/versions/${version.id}/restore`,
+    { method: 'POST', headers: editor },
+  )).ok).toBe(true);
+  const restored = await list();
+  const restoredArrow = restored.find((object) => object.id === arrow)!;
+  expect(restoredArrow.startId).toBe(start);
+  const restoredPoints = connectorPoints(restoredArrow, new Map(restored.map((object) => [object.id, object])));
+  expect((await exports.default.fetch(`${endpoint}/${arrow}`, {
+    method: 'PATCH', headers: editor, body: JSON.stringify({ startId: null }),
+  })).ok).toBe(true);
+  const manuallyDetached = await list();
+  expect(connectorPoints(manuallyDetached.find((object) => object.id === arrow)!,
+    new Map(manuallyDetached.map((object) => [object.id, object])))).toEqual(restoredPoints);
+});
+
+it('replays object creations saved before detached connector points were introduced', async () => {
+  const session = await (await exports.default.fetch('http://mirro.test/api/eval/session', {
+    method: 'POST',
+  })).json<{ board_id: string; editor_token: string }>();
+  const endpoint = `http://mirro.test/api/boards/${session.board_id}/objects`;
+  const input = { type: 'sticky', x: 10, y: 20, w: 200, h: 100, text: 'Offline creation' };
+  const intent = crypto.randomUUID();
+  const options = {
+    method: 'POST',
+    headers: { authorization: `Bearer ${session.editor_token}`, 'idempotency-key': intent },
+    body: JSON.stringify(input),
+  };
+  expect((await exports.default.fetch(endpoint, options)).ok).toBe(true);
+  const board = env.BOARDS.get(env.BOARDS.idFromString(session.board_id));
+  await runInDurableObject(board, async (_instance, state) => {
+    const stored = await state.storage.get<Record<string, unknown>>(`intent:${intent}`);
+    if (!stored) throw new Error('Missing saved creation intent');
+    await state.storage.put(`intent:${intent}`, {
+      ...stored,
+      input: JSON.stringify([input.type, input.x, input.y, input.w, input.h, input.text, null, null, null]),
+    });
+  });
+  expect((await exports.default.fetch(endpoint, {
+    ...options, headers: { ...options.headers, 'x-mirro-recover': 'true' },
+  })).ok).toBe(true);
 });
 
 it('marks evaluator credentials and board data as non-cacheable', async () => {
