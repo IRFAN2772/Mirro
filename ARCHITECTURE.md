@@ -2,6 +2,7 @@
 
 [Back to README](./README.md) · [Local setup](./README.md#local-setup) ·
 [Feature map](#feature-map) · [AI diagram example](#ai-diagram-example) ·
+[Additional and bonus features](#additional-and-bonus-features) ·
 [Evaluator contract](./README.md#required-evaluator-endpoints) ·
 [Deployment](#deployment)
 
@@ -162,6 +163,16 @@ shared board.
 | --- | --- | --- |
 | [Load time at 2,000 objects](./README.md#2000-object-benchmark) | **Open board** through receipt of the full board and first canvas paint. Seeding is excluded. | **0.47–0.65 seconds** across five separate Chrome sessions opening the same pre-seeded board. |
 | [Panning at 2,000 objects](./README.md#2000-object-panning-check) | After opening a 2,000-object Yjs snapshot, drag into a previously offscreen area and check its pixels before releasing the pointer. | The newly visible note painted during the drag. This is a rendering check, not an FPS benchmark. |
+
+## Additional and bonus features
+
+| Feature | How it works |
+| --- | --- |
+| **Bonus: Voice-to-sticky** | The browser records audio and sends it to Cloudflare-hosted Whisper only when the user chooses **Transcribe**. The [voice flow](#voice-capture-and-transcription) keeps the transcript editable before creating a synced sticky or drafting a diagram prompt. Evaluation tokens cannot record. |
+| Board exports | The browser serializes all synced objects to vector SVG and uses that output to create raster PNG and single-page PDF downloads. The export does not upload content or modify the board. |
+| Editable templates | The API example inserts connected architecture cards. Retro and user journey templates insert frames and starter stickies through the normal board write path, so collaborators see and can edit them. |
+| Panning at 2,000 objects | Viewport filtering changes the set of rendered objects during drag while keeping the full board in memory. The [panning check](#large-board-rendering) measures visibility during drag, not frame rate. |
+| Offline comments | The browser stores queued comments by board and identity. On reconnect it replays them with a stable ID; the board persists a comment and any mention notifications together and returns the existing comment on a matching retry. |
 
 ## Design trade-offs
 
