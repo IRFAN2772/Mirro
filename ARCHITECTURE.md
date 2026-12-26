@@ -105,7 +105,9 @@ Invitation links are expiring and revocable. The last owner cannot be removed.
    restoring it reconciles the live document and records the restore.
 4. **Review in context.** Object comments and mention notifications are durable
    board records, not canvas objects. A comment and its notifications are
-   saved together. The client refreshes these records over HTTP; object edits
+   saved together. Offline comments are queued locally by board and identity,
+   then replayed with a stable comment ID so retries do not duplicate comments
+   or notifications. The client refreshes these records over HTTP; object edits
    and presence use the board WebSocket.
 
 ## AI job lifecycle and shared undo

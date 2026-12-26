@@ -8,8 +8,8 @@ import type Konva from 'konva';
 import { Arrow, Ellipse, Group, Layer, Path, Rect, Stage, Text, Transformer } from 'react-konva';
 import * as Y from 'yjs';
 import {
-  architectureKinds, commentLimitError, connectorPoints, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
-  maxContentRequestBytes, notificationLimitError, objectTypes, readObjects, versionLimitError,
+  architectureKinds, connectorPoints, isBoardComment, isBoardMember, isBoardNotification, maxCommentBytes,
+  maxContentRequestBytes, objectTypes, readObjects, versionLimitError,
   type BoardComment, type BoardMember, type BoardNotification, type BoardObject, type ObjectInput,
 } from '../shared/board';
 import AiPanel from './AiPanel';
@@ -19,6 +19,7 @@ import { boardFont, stickyLineHeight, stickyPadding, stickySize } from './board-
 import type { BoardExportFormat } from './board-export';
 import { openBoardCache } from './board-cache';
 import { readPending, removePending, savePending, type PendingGeometry, type PendingObject } from './pending';
+import { pendingCommentPrefix, readPendingComments, removePendingComment, savePendingComment, type PendingComment } from './pending-comments';
 import type { Role } from '../shared/identity';
 import { arrowLayout, objectsInViewport } from './viewport';
 
@@ -451,7 +452,9 @@ export function App() {
   const [commentsError, setCommentsError] = useState('');
   const [commentLoadError, setCommentLoadError] = useState('');
   const [commentRefresh, setCommentRefresh] = useState(0);
-  const commentRequest = useRef<AbortController | null>(null);
+  const [pendingComments, setPendingComments] = useState<PendingComment[]>([]);
+  const [commentRevision, refreshCommentQueue] = useState(0);
+  const [failedComment, setFailedComment] = useState<string | null>(null);
   const [members, setMembers] = useState<BoardMember[]>([]);
   const [notifications, setNotifications] = useState<BoardNotification[]>([]);
   const [notificationsError, setNotificationsError] = useState('');
@@ -969,8 +972,66 @@ export function App() {
     };
   }, [session, status]);
 
-  useEffect(() => { setCommentText(''); setCommentsError(''); }, [session, selectedConfirmedId]);
-  useEffect(() => () => commentRequest.current?.abort(), [session]);
+  useEffect(() => { setCommentText(''); }, [session, selectedConfirmedId]);
+  useEffect(() => {
+    if (!session) return;
+    const changed = (event: StorageEvent) => {
+      if (event.key === null || event.key.startsWith(pendingCommentPrefix(session))) {
+        refreshCommentQueue((current) => current + 1);
+      }
+    };
+    window.addEventListener('storage', changed);
+    return () => window.removeEventListener('storage', changed);
+  }, [session]);
+
+  useEffect(() => {
+    if (!session || session.role === 'viewer') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let sending: PendingComment | undefined;
+    setFailedComment(null);
+    setCommentsBusy(false);
+    void (async () => {
+      const queue = readPendingComments(session);
+      setPendingComments(queue);
+      if (status !== 'Connected') return;
+      setCommentsError('');
+      if (!queue.length) return;
+      setCommentsBusy(true);
+      for (const item of queue) {
+        sending = item;
+        const response = await fetch(`/api/boards/${session.board}/objects/${item.objectId}/comments`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-mirro-identity': session.userId },
+          body: JSON.stringify({ id: item.id, text: item.text }),
+          signal,
+        });
+        if (signal.aborted) return;
+        if (!response.ok) {
+          const detail = await response.text();
+          throw new Error(response.status < 500 || response.status === 507
+            ? detail || `HTTP ${response.status}` : `HTTP ${response.status}`);
+        }
+        const value: unknown = await response.json();
+        if (signal.aborted) return;
+        if (!isBoardComment(value) || value.id !== item.id || value.object_id !== item.objectId ||
+          value.author_id !== session.userId) throw new Error('Invalid comment acknowledgement');
+        removePendingComment(session, item.id);
+        setPendingComments((current) => current.filter(({ id }) => id !== item.id));
+        setComments((current) => mergeComments(current, [value]));
+      }
+    })().catch((cause: unknown) => {
+      if (signal.aborted) return;
+      console.error('Unable to sync locally saved comments', cause);
+      setFailedComment(sending?.id ?? null);
+      setCommentsError(sending
+        ? `Comment not confirmed. Still saved on this device. ${cause instanceof Error ? cause.message : ''}`
+        : 'Unable to read locally saved comments. They have not been deleted.');
+    }).finally(() => {
+      if (!signal.aborted) setCommentsBusy(false);
+    });
+    return () => controller.abort();
+  }, [session, status, commentRevision]);
 
   useEffect(() => {
     if (!session || status !== 'Connected') return;
@@ -1442,6 +1503,8 @@ export function App() {
     if (lifecycleBusyRef.current || pendingGeometryRef.current || historyBusy) return false;
     const warnings = [
       pending.length ? 'Pending changes will remain on this device for this identity.' : '',
+      pendingComments.length ? 'Queued comments will remain on this device for this identity.' : '',
+      commentText.trim() ? 'The unsent comment draft will be lost.' : '',
       objectText.trim() ? 'Text in the input is not saved and will be lost.' : '',
       textDraft && textDraft.text !== textDraft.base ? 'The canvas text draft is not saved and will be lost.' : '',
       textDirty.current ? 'The selected object text is not saved and will be lost.' : '',
@@ -1478,6 +1541,8 @@ export function App() {
     setUndoStack([]);
     setRedoStack([]);
     setComments([]);
+    setPendingComments([]);
+    setFailedComment(null);
     setCommentText('');
     setCommentsBusy(false);
     setCommentsError('');
@@ -1580,53 +1645,22 @@ export function App() {
     }
   }
 
-  async function addComment(event: FormEvent<HTMLFormElement>) {
+  function addComment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!session || !selectedConfirmedId || !commentText.trim() || commentRequest.current) return;
-    const controller = new AbortController();
-    commentRequest.current = controller;
-    setCommentsBusy(true);
+    const text = commentText.trim();
+    if (!session || session.role === 'viewer' || !selectedConfirmedId || !text || commentsBusy) return;
+    if (new TextEncoder().encode(text).byteLength > maxCommentBytes) {
+      setCommentsError('Comment exceeds 4 KiB. Shorten it and try again.');
+      return;
+    }
     setCommentsError('');
     try {
-      const response = await fetch(
-        `/api/boards/${session.board}/objects/${selectedConfirmedId}/comments`,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-mirro-identity': session.userId,
-          },
-          body: JSON.stringify({ text: commentText.trim() }),
-          signal: controller.signal,
-        },
-      );
-      if (controller.signal.aborted) return;
-      if (response.status === 413 && await response.text() === 'Comment exceeds 4 KiB') {
-        setCommentsError('Comment exceeds 4 KiB. Shorten it and try again.');
-        return;
-      }
-      if (response.status === 507) {
-        const message = await response.text();
-        if (message === commentLimitError || message === notificationLimitError) {
-          setCommentsError(message);
-          return;
-        }
-      }
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const value: unknown = await response.json();
-      if (!isBoardComment(value)) throw new Error('Invalid comment acknowledgement');
-      if (controller.signal.aborted) return;
-      setComments((current) => mergeComments(current, [value]));
-      setCommentText((current) => current === commentText ? '' : current);
+      savePendingComment(session, { id: crypto.randomUUID(), objectId: selectedConfirmedId, text });
+      setCommentText('');
+      refreshCommentQueue((current) => current + 1);
     } catch (cause) {
-      if (controller.signal.aborted) return;
-      console.error('Unable to save comment', cause);
-      setCommentsError('Could not confirm the comment. Refresh the thread before retrying.');
-    } finally {
-      if (commentRequest.current === controller) {
-        commentRequest.current = null;
-        if (!controller.signal.aborted) setCommentsBusy(false);
-      }
+      console.error('Unable to save comment on this device', cause);
+      setCommentsError('Unable to save this comment on this device. Your draft is still in the input.');
     }
   }
 
@@ -1691,7 +1725,6 @@ export function App() {
   const redoEntry = redoStack.at(-1);
   const { width, height } = size;
   const evaluation = session?.userId.startsWith('token:');
-  const showAll = evaluation && drawer === 'comments';
   const boardName = session?.name || (session ? 'Live board' : 'Boards');
   const unread = notifications.filter((item) => item.read_at === undefined);
   const rejectedChanges = pending.filter((change) => rejectedPending.current.has(change.id));
@@ -1854,16 +1887,15 @@ export function App() {
       {drawer === 'comments' && <div className="tabs"><span className="tab-active">All comments <b>{comments.length}</b></span></div>}
       <div className="thread-list">
           {drawer === 'comments' && commentThreads}
-          {showAll && <>
-            {sessionSaved && serviceWorkerReady && cacheReady && localReady && <p>Offline ready</p>}
-            {canEditObjects && status === 'Offline' && (
-              <p className="edit-warning">Move and resize changes are saved on this device until reconnect.</p>
-            )}
-          </>}
-          {(drawer === 'outline' || showAll) && (
-            <BoardOutline key={session.board} objects={visibleObjects} selectedId={selectedId} onSelect={setSelectedId} />
+          {drawer === 'outline' && (
+            <>
+              {canEditObjects && status === 'Offline' && (
+                <p className="edit-warning">Move and resize changes are saved on this device until reconnect.</p>
+              )}
+              <BoardOutline key={session.board} objects={visibleObjects} selectedId={selectedId} onSelect={setSelectedId} />
+            </>
           )}
-          {(drawer === 'notifications' || showAll) && (
+          {drawer === 'notifications' && (
             <section className="notifications" aria-label="Notifications">
               <h2>Unread notifications <span>{unread.length}</span></h2>
               <ul className="notification-list">
@@ -1887,7 +1919,7 @@ export function App() {
               {notificationsError && <p className="error" aria-live="polite">{notificationsError}</p>}
             </section>
           )}
-            {(drawer === 'outline' || showAll) && selectedObject && selectedGeometry && (
+            {drawer === 'outline' && selectedObject && selectedGeometry && (
               <section className="selection" aria-label="Selected object">
                 <p role="status">
                   <span>Selected: {selectedObject.text || `Untitled ${selectedObject.type}`}</span>
@@ -1974,7 +2006,9 @@ export function App() {
                 )}
               </section>
             )}
-            <div className="ai-drawer" hidden={drawer !== 'ai'}><AiPanel
+            <div className="ai-drawer" hidden={drawer !== 'ai'}>
+              {evaluation && <p className="muted">Voice recording is disabled for evaluation access. Sign in with GitHub as a board owner or editor to use voice-to-sticky.</p>}
+              <AiPanel
               key={`${session.board}:${session.userId}`}
               board={session.board}
               userId={session.userId}
@@ -1996,7 +2030,7 @@ export function App() {
                 : undefined}
             />
             </div>
-            {(drawer === 'history' || showAll) && <section aria-label="Version history">
+            {drawer === 'history' && <section aria-label="Version history">
               <h2>Version history</h2>
               <p>Restoring changes the board for everyone. Offline edits may appear after reconnect.</p>
               {(session.role === 'owner' || session.role === 'editor') && (
@@ -2029,7 +2063,7 @@ export function App() {
               <button type="button" disabled={status !== 'Connected' || historyBusy} onClick={() => void refreshHistory()}>Refresh history</button>
               {historyError && <p className="error" aria-live="polite">{historyError}</p>}
             </section>}
-            {canEditObjects && (drawer === 'outline' || showAll) && (
+            {canEditObjects && drawer === 'outline' && (
               <form onSubmit={addObject} className="form">
                 <h2>Add using a form</h2>
                 <label>Object type<select value={objectType} onChange={(event) => {
@@ -2046,6 +2080,26 @@ export function App() {
       {drawer === 'comments' && session.role !== 'viewer' && (
         <form className="composer" onSubmit={addComment}>
           {commentsError && <p className="error" role="alert">{commentsError}</p>}
+          {pendingComments.length > 0 && <details>
+            <summary>{pendingComments.length} {pendingComments.length === 1 ? 'comment' : 'comments'} saved locally</summary>
+            <ul>{pendingComments.map(({ id, text }) => <li key={id}>
+              <p>{text}</p>
+              {id === failedComment && <>
+                <button type="button" disabled={status !== 'Connected' || commentsBusy}
+                  onClick={() => refreshCommentQueue((current) => current + 1)}>Retry comment</button>
+                <button type="button" disabled={commentsBusy} onClick={() => {
+                  try {
+                    removePendingComment(session, id);
+                    setCommentsError('');
+                    refreshCommentQueue((current) => current + 1);
+                  } catch (cause) {
+                    console.error('Unable to discard locally saved comment', cause);
+                    setCommentsError('Unable to discard the locally saved comment.');
+                  }
+                }}>Discard saved comment</button>
+              </>}
+            </li>)}</ul>
+          </details>}
           {selectedConfirmedId && members.some((member) => member.id !== session.userId) && (
             <details className="comment-mentions"><summary>Mention someone</summary>
               <div className="mention-targets">
@@ -2063,8 +2117,9 @@ export function App() {
               placeholder={selectedConfirmedId ? 'Write a comment…' : 'Select an object to comment'}
               value={commentText} disabled={!selectedConfirmedId}
               onChange={(event) => setCommentText(event.target.value)} maxLength={maxCommentBytes} required />
-            <button type="submit" className="primary" aria-label="Send comment" title="Send comment"
-              disabled={!selectedConfirmedId || commentsBusy || status !== 'Connected' || !commentText.trim()}><Send size={15} /></button>
+            <button type="submit" className="primary" aria-label={status === 'Connected' ? 'Send comment' : 'Queue comment'}
+              title={status === 'Connected' ? 'Send comment' : 'Queue comment until connected'}
+              disabled={!selectedConfirmedId || commentsBusy || !commentText.trim()}><Send size={15} /></button>
           </div>
         </form>
       )}
@@ -2327,7 +2382,7 @@ export function App() {
               : unsavedText ? 'Text in input is not saved' : 'All changes saved'}</span>}
             {pending.length > 0 && unsavedText && <span>Text in input is not saved</span>}
             {pending.some((change) => change.sent) && <span>Waiting for board confirmation</span>}
-            {!evaluation && sessionSaved && serviceWorkerReady && cacheReady && localReady && <span>Offline ready</span>}
+            {sessionSaved && serviceWorkerReady && cacheReady && localReady && <span>Offline ready</span>}
             <button type="button" className="text-button" onClick={() => toggleDrawer('history')}>History</button>
           </div>}
         </footer>

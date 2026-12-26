@@ -613,6 +613,10 @@ export class Board extends DurableObject<Env> {
         return new Response('Invalid comment', { status: 400 });
       }
       const text = value.text.trim();
+      const commentId = 'id' in value ? value.id : crypto.randomUUID();
+      if (typeof commentId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(commentId)) {
+        return new Response('Invalid comment ID', { status: 400 });
+      }
       if (new TextEncoder().encode(text).byteLength > maxCommentBytes) {
         return new Response('Comment exceeds 4 KiB', { status: 413 });
       }
@@ -620,6 +624,13 @@ export class Board extends DurableObject<Env> {
         const currentRole = await this.ctx.storage.get<Role>(identity);
         if (currentRole !== 'owner' && currentRole !== 'editor' && currentRole !== 'commenter') {
           return new Response('Forbidden', { status: 403 });
+        }
+        const key = `comment:${commentMatch[1]}:${commentId}`;
+        const existing = await this.ctx.storage.get<BoardComment>(key);
+        if (existing) {
+          return existing.author_id === identity && existing.text === text
+            ? Response.json(existing)
+            : new Response('Comment ID already used', { status: 409 });
         }
         if (!readObjects(this.doc).some((object) => object.id === commentMatch[1])) {
           return new Response('Object not found', { status: 404 });
@@ -638,7 +649,7 @@ export class Board extends DurableObject<Env> {
           return new Response(notificationLimitError, { status: 507 });
         }
         const comment: BoardComment = {
-          id: crypto.randomUUID(),
+          id: commentId,
           object_id: commentMatch[1],
           text,
           author_id: identity,
@@ -646,7 +657,7 @@ export class Board extends DurableObject<Env> {
           created_at: Date.now(),
         };
         const records: Record<string, BoardComment | BoardNotification> = {
-          [`comment:${comment.object_id}:${comment.id}`]: comment,
+          [key]: comment,
         };
         for (const recipient of mentioned) {
           const id = crypto.randomUUID();

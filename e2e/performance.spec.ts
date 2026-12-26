@@ -30,13 +30,15 @@ test('a 2,000-object board opens and paints within two seconds', async ({ page, 
   const start = Date.now();
   await page.getByRole('button', { name: 'Open board' }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Board objects 2000' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Export board' })).toBeEnabled();
   await expect(page.locator('canvas').first()).toBeVisible();
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const elapsed = Date.now() - start;
   console.log(`Board open to canvas paint: ${elapsed} ms`);
   expect(elapsed).toBeLessThan(2_000);
 
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Board objects 2000' })).toBeVisible();
   const outline = page.locator('.object-list').getByRole('button');
   await expect(outline).toHaveCount(100);
   await page.getByRole('button', { name: 'Show more objects' }).click();
@@ -64,7 +66,9 @@ test('a 2,000-object board paints newly visible notes during a drag', async ({ p
   doc.destroy();
   await page.routeWebSocket(`**/api/boards/${board}/sync`, (socket) => { socket.send(update); });
   await page.goto('/');
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Board objects 2000' })).toBeVisible();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
 
   const canvas = page.locator('canvas').first();
   const bounds = await canvas.boundingBox();

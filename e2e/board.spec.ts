@@ -70,6 +70,7 @@ test('create and connect a request diagram directly on the canvas', async ({ bro
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await expect(viewer.getByRole('toolbar', { name: 'Canvas tools' })).toHaveCount(0);
@@ -165,6 +166,7 @@ test('create and connect a request diagram directly on the canvas', async ({ bro
   await editor.getByRole('button', { name: 'Undo', exact: true }).click();
   await expect(viewer.getByRole('button', { name: 'Select Web app' })).toBeVisible();
   await editor.reload();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByRole('button', { name: 'Select POST /api/login' })).toBeVisible();
   await editor.close();
   await viewer.close();
@@ -180,6 +182,7 @@ test('creating a canvas object can be undone and redone', async ({ browser, requ
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   const bounds = await editor.locator('canvas').first().boundingBox();
@@ -349,6 +352,7 @@ test('evaluator and browser edits appear live for another viewer', async ({ brow
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
 
@@ -378,13 +382,14 @@ test('ten browser sessions see concurrent editor additions', async ({ browser, r
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(index % 2 ? session.editor_token : session.owner_token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible({ timeout: 20_000 });
     await page.getByLabel('New sticky').fill(`Editor note ${index}`);
   }));
   await Promise.all(pages.map((page) => page.getByRole('button', { name: 'Add sticky' }).click()));
   const expected = Array.from({ length: 10 }, (_, index) => `Editor note ${index}`);
   await Promise.all(pages.map(async (page) => {
-    const items = page.getByRole('listitem');
+    const items = page.locator('.object-list').getByRole('listitem');
     await expect(items).toHaveCount(10, { timeout: 20_000 });
     expect((await items.allTextContents()).sort()).toEqual(expected);
     await page.close();
@@ -399,6 +404,7 @@ test('a disconnected browser reconnects and catches up on missed edits', async (
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.context().setOffline(true);
   await expect(page.getByText('Offline', { exact: true })).toBeVisible();
@@ -424,6 +430,7 @@ test('a sticky created offline stays pending and reaches another viewer after re
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await editor.context().setOffline(true);
@@ -454,6 +461,7 @@ test('an offline creation undone before reconnect does not remain pending', asyn
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.context().setOffline(true);
   await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
@@ -477,6 +485,7 @@ test('offline changes and the cached board survive a refresh before syncing', as
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Connected', { exact: true })).toBeVisible();
   const existing = await request.post(`/api/boards/${session.board_id}/objects`, {
     headers: { authorization: `Bearer ${session.editor_token}` },
@@ -490,6 +499,7 @@ test('offline changes and the cached board survive a refresh before syncing', as
   await editor.getByRole('button', { name: 'Add sticky' }).click();
   await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
   await editor.reload();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Already on board', { exact: true })).toBeVisible();
   await expect(editor.getByText('Keep across refresh', { exact: true })).toBeVisible();
   await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
@@ -515,6 +525,7 @@ test('pending changes stay isolated when the signed-in identity changes', async 
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await context.setOffline(true);
@@ -544,6 +555,7 @@ test('a lost acknowledgement retries without duplicating a committed sticky', as
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Connected', { exact: true })).toBeVisible();
   let first = true;
   await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
@@ -576,6 +588,7 @@ test('a malformed success response does not discard a pending sticky', async ({ 
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Connected', { exact: true })).toBeVisible();
   let first = true;
   await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
@@ -613,6 +626,7 @@ test('a user can zoom and pan the canvas without changing board objects', async 
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Canvas note', { exact: true })).toBeVisible();
   const canvas = page.locator('canvas').first();
   const before = await canvas.screenshot();
@@ -671,6 +685,7 @@ test('an editor can create different object types while offline', async ({ brows
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.context().setOffline(true);
   const types = ['sticky', 'rect', 'ellipse', 'text', 'connector', 'frame'];
@@ -699,6 +714,7 @@ test('a local storage failure keeps the unsaved text visible', async ({ browser,
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.context().setOffline(true);
   await page.evaluate(() => {
@@ -723,6 +739,7 @@ test('an oversized offline object stays in the input instead of entering the syn
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.context().setOffline(true);
   await page.getByLabel('New sticky').fill('é'.repeat(131_072));
@@ -754,6 +771,7 @@ for (const [status, message] of [
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await expect(page.getByText('Offline ready', { exact: true })).toBeVisible();
   await page.getByLabel('New sticky').fill('Rejected change');
@@ -775,6 +793,7 @@ for (const [status, message] of [
   await expect(page.getByRole('alert')).toContainText(message);
   await page.context().setOffline(true);
   await page.reload();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Rejected change', { exact: true })).toBeVisible();
   await expect(page.getByText('1 change saved locally', { exact: true })).toBeVisible();
   reject = false;
@@ -796,6 +815,7 @@ test('a capacity-rejected restore reports that it was not applied', async ({ bro
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.owner_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.getByLabel('Version name').fill('Baseline');
   await page.getByRole('button', { name: 'Save version' }).click();
@@ -820,6 +840,7 @@ test('closing a board warns before discarding unsaved input', async ({ browser, 
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(session.editor_token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await open();
@@ -846,6 +867,7 @@ test('closing a board preserves pending edits for the same identity only', async
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await open(session.editor_token);
@@ -873,6 +895,7 @@ test('an oversized version name stays in the input and can be shortened', async 
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.owner_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   const name = 'é'.repeat(131_072);
   await page.getByLabel('Version name').fill(name);
@@ -903,6 +926,7 @@ test('a full version history explains how to save after deleting a version', asy
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.owner_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Delete Version 0' })).toBeVisible();
   await page.getByLabel('Version name').fill('New version');
   await page.getByRole('button', { name: 'Save version' }).click();
@@ -930,21 +954,27 @@ test('version history updates for other collaborators without refreshing', async
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await owner.getByLabel('New sticky').fill('Before restore');
   await owner.getByRole('button', { name: 'Add sticky' }).click();
   await expect(owner.getByText('All changes saved', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await owner.getByLabel('Version name').fill('Shared baseline');
   await owner.getByRole('button', { name: 'Save version' }).click();
+  await editor.getByRole('button', { name: 'History', exact: true }).click();
+  await viewer.getByRole('button', { name: 'History', exact: true }).click();
   await expect(editor.getByRole('button', { name: 'Restore Shared baseline' })).toBeVisible();
   await expect(viewer.getByRole('region', { name: 'Version history' }).getByText('Shared baseline')).toBeVisible();
   await expect(viewer.getByRole('button', { name: 'Restore Shared baseline' })).toHaveCount(0);
 
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await editor.getByLabel('New sticky').fill('After baseline');
   await editor.getByRole('button', { name: 'Add sticky' }).click();
   await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
   editor.once('dialog', (dialog) => dialog.accept());
+  await editor.getByRole('button', { name: 'History', exact: true }).click();
   await editor.getByRole('button', { name: 'Restore Shared baseline' }).click();
   await expect(owner.getByText('After baseline', { exact: true })).toHaveCount(0);
   await expect(owner.getByText('editor restored Shared baseline', { exact: true })).toBeVisible();
@@ -966,11 +996,13 @@ test('a shared restore preserves an offline editor later creation', async ({ bro
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
   await owner.getByLabel('New sticky').fill('Before version');
   await owner.getByRole('button', { name: 'Add sticky' }).click();
   await expect(owner.getByText('All changes saved', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await owner.getByLabel('Version name').fill('Baseline');
   await owner.getByRole('button', { name: 'Save version' }).click();
   await expect(owner.getByRole('button', { name: 'Restore Baseline' })).toBeVisible();
@@ -979,17 +1011,22 @@ test('a shared restore preserves an offline editor later creation', async ({ bro
   await editor.getByLabel('New sticky').fill('Offline creation');
   await editor.getByRole('button', { name: 'Add sticky' }).click();
   await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   await owner.getByLabel('New sticky').fill('After version');
   await owner.getByRole('button', { name: 'Add sticky' }).click();
   await expect(owner.getByText('All changes saved', { exact: true })).toBeVisible();
   owner.once('dialog', (dialog) => dialog.accept());
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await owner.getByRole('button', { name: 'Restore Baseline' }).click();
-  await expect(owner.getByText('After version', { exact: true })).toHaveCount(0);
-  await expect(owner.getByText('Before version', { exact: true })).toBeVisible();
+  await expect(owner.getByText('owner restored Baseline', { exact: true })).toBeVisible();
 
   await editor.context().setOffline(false);
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(owner.getByText('Offline creation', { exact: true })).toBeVisible();
+  await expect(owner.getByText('After version', { exact: true })).toHaveCount(0);
+  await expect(owner.getByText('Before version', { exact: true })).toBeVisible();
   await expect(editor.getByText('All changes saved', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await expect(owner.getByText('owner restored Baseline', { exact: true })).toBeVisible();
   owner.once('dialog', (dialog) => dialog.accept());
   await owner.getByRole('button', { name: 'Delete Baseline' }).click();
@@ -1009,11 +1046,14 @@ test('a lost create acknowledgement can recover after a restore', async ({ brows
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await owner.getByLabel('Version name').fill('Empty');
   await owner.getByRole('button', { name: 'Save version' }).click();
   await expect(owner.getByRole('button', { name: 'Restore Empty' })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   let first = true;
   await editor.route(`**/api/boards/${session.board_id}/objects`, async (route) => {
     if (first && route.request().method() === 'POST') {
@@ -1031,8 +1071,11 @@ test('a lost create acknowledgement can recover after a restore', async ({ brows
   await expect(owner.getByText('Recover after restore', { exact: true })).toBeVisible();
   await editor.context().setOffline(true);
   await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   owner.once('dialog', (dialog) => dialog.accept());
   await owner.getByRole('button', { name: 'Restore Empty' }).click();
+  await expect(owner.getByText('owner restored Empty', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(owner.getByText('Recover after restore', { exact: true })).toHaveCount(0);
   await editor.context().setOffline(false);
   await expect(owner.getByText('Recover after restore', { exact: true })).toBeVisible();
@@ -1063,18 +1106,24 @@ test('a confirmed create missing from the reconnect snapshot recovers after rest
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await owner.getByLabel('Version name').fill('Empty');
   await owner.getByRole('button', { name: 'Save version' }).click();
   await expect(owner.getByRole('button', { name: 'Restore Empty' })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   await editor.getByLabel('New sticky').fill('Awaiting observation');
   await editor.getByRole('button', { name: 'Add sticky' }).click();
   await expect(editor.getByText('Waiting for board confirmation', { exact: true })).toBeVisible();
   await expect(owner.getByText('Awaiting observation', { exact: true })).toBeVisible();
   await editor.context().setOffline(true);
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   owner.once('dialog', (dialog) => dialog.accept());
   await owner.getByRole('button', { name: 'Restore Empty' }).click();
+  await expect(owner.getByText('owner restored Empty', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(owner.getByText('Awaiting observation', { exact: true })).toHaveCount(0);
   dropUpdates = false;
   await editor.context().setOffline(false);
@@ -1107,11 +1156,14 @@ test('an offline tab does not confirm another tab change from a stale board', as
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   }
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   await owner.getByLabel('Version name').fill('Empty');
   await owner.getByRole('button', { name: 'Save version' }).click();
   await expect(owner.getByRole('button', { name: 'Restore Empty' })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
 
   await observer.route(`**/api/boards/${session.board_id}/objects`, (route) => route.abort());
   let releaseResponse!: () => void;
@@ -1141,8 +1193,11 @@ test('an offline tab does not confirm another tab change from a stale board', as
     window.dispatchEvent(new Event('offline'));
   });
   await expect(observer.getByText('Offline', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'History', exact: true }).click();
   owner.once('dialog', (dialog) => dialog.accept());
   await owner.getByRole('button', { name: 'Restore Empty' }).click();
+  await expect(owner.getByText('owner restored Empty', { exact: true })).toBeVisible();
+  await owner.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(owner.getByText('Confirmed on server', { exact: true })).toHaveCount(0);
   releaseResponse();
   await expect(editor.getByText('Waiting for board confirmation', { exact: true })).toBeVisible();
@@ -1195,6 +1250,7 @@ test('an editor can move and an owner can resize an object for a live viewer', a
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Select Shared object' }).click();
     await expect(page.getByLabel('Selected object geometry')).toContainText('x 80, y 80, 200 × 120');
@@ -1255,6 +1311,7 @@ test('offline geometry edits remain local and replay on reconnect', async ({ bro
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Select Offline move' }).click();
   }
@@ -1279,6 +1336,7 @@ test('offline geometry edits remain local and replay on reconnect', async ({ bro
   await editor.getByRole('button', { name: 'Redo', exact: true }).click();
   await expect(editor.getByLabel('Selected object geometry')).toContainText('x 130, y 120, 200 × 120');
   await editor.reload();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
   await expect(editor.getByText('3 changes saved locally', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select Offline move' }).click();
@@ -1294,6 +1352,54 @@ test('offline geometry edits remain local and replay on reconnect', async ({ bro
   });
   await editor.close();
   await viewer.close();
+});
+
+test('an evaluator queues a comment offline and retries a lost acknowledgement without duplication', async ({ page, request }) => {
+  const response = await request.post('/api/eval/session');
+  expect(response.ok()).toBe(true);
+  const { board_id, commenter_token, owner_token } = await response.json();
+  const root = `/api/boards/${board_id}`;
+  const headers = { authorization: `Bearer ${commenter_token}` };
+  const object = await request.post(`${root}/objects`, {
+    headers: { authorization: `Bearer ${owner_token}` },
+    data: { type: 'sticky', x: 80, y: 80, w: 200, h: 120, text: 'Offline target' },
+  });
+  expect(object.ok()).toBe(true);
+  const { id } = await object.json();
+  const endpoint = `${root}/objects/${id}/comments`;
+  await openEvaluationAccess(page);
+  await page.getByLabel('Board ID').fill(board_id);
+  await page.getByLabel('Access token').fill(commenter_token);
+  await page.getByRole('button', { name: 'Open board' }).click();
+  await expect(page.getByLabel('Object comments')).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Board objects|Version history|Unread notifications|Add using a form/ })).toHaveCount(0);
+  await page.getByRole('button', { name: 'AI facilitator' }).click();
+  await expect(page.getByText(/Voice recording is disabled for evaluation access/)).toBeVisible();
+  await page.getByRole('button', { name: 'Comments' }).click();
+  await expect(page.getByText('Offline ready', { exact: true })).toBeVisible();
+  const bounds = await page.locator('canvas').first().boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  await page.mouse.click(bounds.x + 105, bounds.y + 105);
+  await page.context().setOffline(true);
+  await page.getByRole('textbox', { name: 'Comment' }).fill('Keep this comment');
+  await page.getByRole('button', { name: 'Queue comment' }).click();
+  await expect(page.getByText('1 comment saved locally')).toBeVisible();
+  expect(await (await request.get(endpoint, { headers })).json()).toEqual({ comments: [] });
+  await page.reload();
+  await expect(page.getByText('1 comment saved locally')).toBeVisible();
+  await page.route(`**${endpoint}`, async (route) => {
+    const saved = await route.fetch();
+    expect(saved.status()).toBe(201);
+    await route.abort();
+  }, { times: 1 });
+  await page.context().setOffline(false);
+  await expect(page.getByRole('alert').filter({ hasText: 'Comment not confirmed' })).toBeVisible();
+  await page.getByText('1 comment saved locally').click();
+  await page.getByRole('button', { name: 'Retry comment' }).click();
+  await expect(page.getByLabel('Object comments')).toContainText('Keep this comment');
+  await expect(page.getByText('1 comment saved locally')).toHaveCount(0);
+  const result = await (await request.get(endpoint, { headers })).json();
+  expect(result.comments.map(({ text }: { text: string }) => text)).toEqual(['Keep this comment']);
 });
 
 test('a commenter can mention a viewer who opens the notified object thread', async ({ browser, request }) => {
@@ -1333,7 +1439,9 @@ test('a commenter can mention a viewer who opens the notified object thread', as
 
   const input = commenter.getByRole('textbox', { name: 'Comment' });
   await expect(input).toBeDisabled();
-  await commenter.getByRole('button', { name: 'Select Comment target' }).click();
+  const bounds = await commenter.locator('canvas').first().boundingBox();
+  if (!bounds) throw new Error('Canvas is not visible');
+  await commenter.mouse.click(bounds.x + 105, bounds.y + 105);
   await commenter.getByText('Mention someone', { exact: true }).click();
   await expect(commenter.getByRole('button', { name: /^Mention viewer/ })).toBeVisible();
   await commenter.getByRole('button', { name: /^Mention viewer/ }).click();
@@ -1346,6 +1454,8 @@ test('a commenter can mention a viewer who opens the notified object thread', as
   await expect(threads.getByRole('button', { name: 'Other object' })).toHaveAttribute('aria-pressed', 'true');
   await expect(threads.getByText('Please review this decision')).toBeVisible();
 
+  const notifications = viewer.getByRole('button', { name: 'Notifications', exact: true });
+  await notifications.click();
   await viewer.getByRole('button', { name: 'Refresh notifications' }).click();
   await expect(viewer.getByText('commenter mentioned you on an object.')).toBeVisible();
   const notificationsUrl = `/api/boards/${session.board_id}/notifications`;
@@ -1357,6 +1467,8 @@ test('a commenter can mention a viewer who opens the notified object thread', as
   await viewer.getByRole('button', { name: 'Open thread' }).click();
   await expect(viewer.getByLabel('Object comments')).toContainText('Please review this decision');
   await expect(threads.getByRole('button', { name: 'Comment target' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(viewer.getByText('Viewer access is read only.', { exact: true })).toBeVisible();
+  await notifications.click();
   await expect(viewer.getByText('No unread notifications.', { exact: true })).toBeVisible();
   await viewer.route(`**${notificationsUrl}`, (route) => route.fulfill({ json: unreadSnapshot }));
   const [staleResponse] = await Promise.all([
@@ -1365,7 +1477,6 @@ test('a commenter can mention a viewer who opens the notified object thread', as
   ]);
   await staleResponse.finished();
   await expect(viewer.getByText('No unread notifications.', { exact: true })).toBeVisible();
-  await expect(viewer.getByText('Viewer access is read only.', { exact: true })).toBeVisible();
   await viewer.getByRole('button', { name: 'Workspace members' }).click();
   const members = viewer.getByRole('dialog', { name: 'Workspace members' });
   await expect(members.getByText('Members with access to this board.')).toBeVisible();
@@ -1401,6 +1512,7 @@ test('a delayed move does not overwrite a concurrent resize', async ({ browser, 
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await page.getByRole('button', { name: 'Select Concurrent object' }).click();
   }
 
@@ -1477,6 +1589,7 @@ test('a concurrent resize releases a durably acknowledged move', async ({ browse
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await page.getByRole('button', { name: 'Select Observed move' }).click();
   dropNextUpdate = true;
   const bounds = await page.locator('canvas').first().boundingBox();
@@ -1524,6 +1637,7 @@ test('an uncertain move acknowledgement stays pending and retries safely', async
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await page.getByRole('button', { name: 'Select Uncertain move' }).click();
   const bounds = await page.locator('canvas').first().boundingBox();
   if (!bounds) throw new Error('Canvas is not visible');
@@ -1568,6 +1682,7 @@ test('viewers and commenters can select and pan but cannot mutate objects', asyn
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Select Read only object' }).click();
     await expect(page.getByText('Read only', { exact: true })).toBeVisible();
@@ -1603,6 +1718,7 @@ test('an editor can edit text and undo and redo the edit', async ({ browser, req
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Select Before' }).click();
   await page.getByLabel('Selected object text').fill('After');
@@ -1636,6 +1752,7 @@ test('an offline deletion survives reload and syncs after reconnect', async ({ b
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select Delete offline' }).click();
   await editor.context().setOffline(true);
@@ -1644,6 +1761,7 @@ test('an offline deletion survives reload and syncs after reconnect', async ({ b
   await expect(editor.getByRole('button', { name: 'Select Delete offline' })).toHaveCount(0);
   await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
   await editor.reload();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByRole('button', { name: 'Select Delete offline' })).toHaveCount(0);
   await expect(editor.getByText('1 change saved locally', { exact: true })).toBeVisible();
   await editor.context().setOffline(false);
@@ -1677,6 +1795,7 @@ test('offline delete undo and redo survive a lost acknowledgement', async ({ bro
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select Undo offline' }).click();
   await editor.context().setOffline(true);
@@ -1710,6 +1829,7 @@ test('a conflicting offline deletion stays local until discarded', async ({ brow
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select Original' }).click();
   await editor.context().setOffline(true);
@@ -1740,6 +1860,7 @@ test('connected objects deleted offline replay in order', async ({ browser, requ
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.context().setOffline(true);
   await expect(editor.getByText('Offline', { exact: true })).toBeVisible();
@@ -1768,6 +1889,7 @@ test('an offline text edit survives reload and merges with a disjoint remote edi
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select hello world' }).click();
   await editor.context().setOffline(true);
@@ -1780,6 +1902,7 @@ test('an offline text edit survives reload and merges with a disjoint remote edi
   await editor.getByRole('button', { name: 'Save text' }).click();
   await expect(editor.getByText('2 changes saved locally', { exact: true })).toBeVisible();
   await editor.reload();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByRole('button', { name: 'Select hello brave new world' })).toBeVisible();
   const remote = await request.patch(`/api/boards/${session.board_id}/objects/${id}`, {
     headers: { authorization: `Bearer ${session.owner_token}` },
@@ -1810,6 +1933,7 @@ test('an overlapping offline text edit remains local without overwriting a remot
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select hello world' }).click();
   await editor.context().setOffline(true);
@@ -1833,6 +1957,7 @@ test('an overlapping offline text edit remains local without overwriting a remot
   });
   expect((await list.json()).objects[0].text).toBe('hello remote');
   await editor.reload();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByRole('button', { name: 'Select hello local again' })).toBeVisible();
   await expect(editor.getByText('2 changes saved locally', { exact: true })).toBeVisible();
   await editor.close();
@@ -1851,6 +1976,7 @@ test('an offline text edit can be undone after merging a disjoint remote edit', 
   await editor.getByLabel('Board ID').fill(session.board_id);
   await editor.getByLabel('Access token').fill(session.editor_token);
   await editor.getByRole('button', { name: 'Open board' }).click();
+  await editor.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(editor.getByText('Offline ready', { exact: true })).toBeVisible();
   await editor.getByRole('button', { name: 'Select hello world' }).click();
   await editor.context().setOffline(true);
@@ -1895,6 +2021,7 @@ test('disjoint text edits from two browser editors merge', async ({ browser, req
     await page.getByLabel('Board ID').fill(session.board_id);
     await page.getByLabel('Access token').fill(token);
     await page.getByRole('button', { name: 'Open board' }).click();
+    await page.getByRole('button', { name: 'Outline', exact: true }).click();
     await expect(page.getByText('Connected', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Select hello world' }).click();
   }
@@ -1937,6 +2064,7 @@ test('a delayed text acknowledgement cannot replace another selection draft', as
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Select First draft' }).click();
   await page.getByLabel('Selected object text').fill('First changed');
@@ -1985,6 +2113,7 @@ test('connectors attach and moving a frame moves its grouped contents', async ({
   await page.getByLabel('Board ID').fill(session.board_id);
   await page.getByLabel('Access token').fill(session.editor_token);
   await page.getByRole('button', { name: 'Open board' }).click();
+  await page.getByRole('button', { name: 'Outline', exact: true }).click();
   await expect(page.getByText('Connected', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Select Relationship' }).click();
   await page.getByLabel('Connector start').selectOption(firstId);

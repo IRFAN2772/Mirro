@@ -163,15 +163,21 @@ it('creates one notification for a successful distinct mention and none for self
   const viewer = members.find((member) => member.role === 'viewer');
   if (!commenter || !viewer) throw new Error('Missing evaluation members');
 
-  const created = await exports.default.fetch(commentEndpoint(session, objectId), {
+  const id = crypto.randomUUID();
+  const text = `@${commenter.id} do not notify me; @${viewer.id} and again @${viewer.id}`;
+  const post = (token: string, message = text) => exports.default.fetch(commentEndpoint(session, objectId), {
     method: 'POST',
-    headers: { authorization: `Bearer ${session.commenter_token}` },
-    body: JSON.stringify({
-      text: `@${commenter.id} do not notify me; @${viewer.id} and again @${viewer.id}`,
-    }),
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ id, text: message }),
   });
+  const created = await post(session.commenter_token);
   expect(created.status).toBe(201);
   const comment = await created.json<BoardComment>();
+  const retried = await post(session.commenter_token);
+  expect(retried.status).toBe(200);
+  expect(await retried.json()).toEqual(comment);
+  expect((await post(session.owner_token)).status).toBe(409);
+  expect((await post(session.commenter_token, 'Different text')).status).toBe(409);
   const viewerInbox = await exports.default.fetch(`${endpoint}/notifications`, {
     headers: { authorization: `Bearer ${session.viewer_token}` },
   });
