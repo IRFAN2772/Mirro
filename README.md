@@ -128,14 +128,14 @@ and `frame`. Service and database cards are styled `rect` objects.
 | Panning at 2,000 objects | With the board already open, the canvas renders objects near the viewport and updates that set while you drag. The [panning check](#2000-object-panning-check) verifies that a newly visible note paints **before** you release the pointer. |
 | Comments | Post in an object's comment thread, browse all object comments from the board feed, and use canvas markers to find discussions. Queue comments offline on existing objects; they are saved on this device and sent when you reopen the same board as the same user or reconnect. Mentions notify members when the comment is delivered. |
 | AI facilitator | Cluster selected stickies into labeled themes, turn a prompt into editable shapes and attached connectors, or summarize the board with action items. Jobs show progress, and all three outputs sync as board edits with selective undo. Choose **Show diagram on canvas** to jump to the generated objects. The [AI tests](./test/ai.test.ts) verify all three apply-and-undo paths. |
-| Voice-to-sticky | Signed-in owners and editors can record up to 30 seconds, transcribe, and review or edit the draft. Add a sticky sized to its transcript, or use the transcript as a diagram prompt and review it before sending. The [browser test](./e2e/ai.spec.ts) verifies this flow with simulated audio and mocked transcription. Use a GitHub account, not an evaluator token, for live voice. |
+| Voice-to-sticky | Board owners and editors can record up to 30 seconds, transcribe, and review or edit the draft. Add a sticky sized to its transcript, or use the transcript as a diagram prompt and review it before sending. The [browser test](./e2e/ai.spec.ts) uses simulated audio and mocked transcription. |
 | Setup, tests, and deployment | Follow the [setup guide](#local-setup), use the [test logins](#test-logins) and [evaluator endpoints](#required-evaluator-endpoints), run the [test suite](#verification), or follow the [deployment steps](./ARCHITECTURE.md#deployment). |
 
 ## Additional and bonus features
 
 | Feature | What it does |
 | --- | --- |
-| **Bonus: Voice-to-sticky** | Record up to 30 seconds, transcribe, and review the text before adding it as a sticky. You can also use the transcript as a diagram prompt. Requires GitHub sign-in as a board owner or editor. |
+| **Bonus: Voice-to-sticky** | Record up to 30 seconds, transcribe, and review the text before adding it as a sticky or using it as a diagram prompt. On the live evaluation board, open **AI facilitator** with an owner or editor token. GitHub sign-in is not needed for judges. |
 | Board exports | Download the whole synced board as PNG, SVG, or a single-page PDF, including objects outside the current view. |
 | Editable templates | Start from an API request flow, a retrospective, or a user journey. Edit the starter cards and notes like any other board objects. |
 | Panning at 2,000 objects | Objects come into view during a drag, without waiting for pointer release. This has its own [browser check](#2000-object-panning-check), separate from load time. |

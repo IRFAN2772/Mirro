@@ -64,7 +64,7 @@ flowchart LR
 | Persistence and version history | The Durable Object compacts its update log into Yjs snapshots. Separately, owners and editors can save, restore, or delete named versions. A restore updates the shared document, appends an audit record, and refreshes collaborators' history views. |
 | Comments, mentions, and notifications | Comments attach to an object and appear in a board-wide feed with canvas markers. Mentions target current board members; their in-app notifications link back to the object discussion and track read state. |
 | AI facilitator | Clustering arranges selected stickies into themes; diagrams create editable components and connectors; summaries add a digest and action items. Each job shows progress and writes through the normal board path with selective undo. |
-| Voice-to-sticky | Signed-in owners and editors record up to 30 seconds, transcribe on request, and review the result before creating a correctly sized sticky or drafting a diagram prompt. Mirro does not persist the recording. |
+| Voice-to-sticky | Board owners and editors record up to 30 seconds, transcribe on request, and review the result before creating a correctly sized sticky or drafting a diagram prompt. Mirro does not persist the recording. |
 | Load time at 2,000 objects | The [benchmark](./README.md#2000-object-benchmark) measures opening the board through canvas paint. Initial viewport culling and rendering only the first 100 outline rows keep offscreen content out of the first render. |
 | Panning at 2,000 objects | The [viewport filter](./src/client/viewport.ts) updates the render set during the drag. A separate test checks that newly visible objects paint before pointer release; it does not measure initial load or FPS. |
 | Evaluation and deployment | The production and local Workers expose the [exact evaluator endpoints](./README.md#required-evaluator-endpoints). Each session creates a new board with four disposable, board-scoped role tokens. API and browser sessions share the same board path. |
@@ -145,8 +145,11 @@ example design, not services Mirro uses to run its own backend.
 
 Voice is a separate short request, not a queued board mutation. The browser
 records locally, then sends bounded audio when the user chooses **Transcribe**.
-The Worker checks the signed-in user's board role and rate limit before calling
-Whisper. **Add sticky note** measures wrapped transcript text before saving
+The Worker checks the board role and rate limit before calling Whisper.
+Evaluation owners and editors share a separate limit of five requests per
+minute per Cloudflare location. Set `EVAL_VOICE_ENABLED` to `false` and redeploy
+to turn off evaluator recording without disabling GitHub users or evaluation
+boards. **Add sticky note** measures wrapped transcript text before saving
 normal, shared object geometry. **Use transcript for diagram** instead copies
 the draft into the diagram form without submitting it or carrying over consent.
 
@@ -168,7 +171,7 @@ shared board.
 
 | Feature | How it works |
 | --- | --- |
-| **Bonus: Voice-to-sticky** | The browser records audio and sends it to Cloudflare-hosted Whisper only when the user chooses **Transcribe**. The [voice flow](#voice-capture-and-transcription) keeps the transcript editable before creating a synced sticky or drafting a diagram prompt. Evaluation tokens cannot record. |
+| **Bonus: Voice-to-sticky** | The browser sends a clip to Cloudflare-hosted Whisper only when the user chooses **Transcribe**. The [voice flow](#voice-capture-and-transcription) keeps the transcript editable before creating a synced sticky or drafting a diagram prompt. Live evaluation owners and editors can try it without GitHub sign-in. |
 | Board exports | The browser serializes all synced objects to vector SVG and uses that output to create raster PNG and single-page PDF downloads. The export does not upload content or modify the board. |
 | Editable templates | The API example inserts connected architecture cards. Retro and user journey templates insert frames and starter stickies through the normal board write path, so collaborators see and can edit them. |
 | Panning at 2,000 objects | Viewport filtering changes the set of rendered objects during drag while keeping the full board in memory. The [panning check](#large-board-rendering) measures visibility during drag, not frame rate. |

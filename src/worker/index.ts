@@ -27,6 +27,7 @@ export type Env = {
   GITHUB_CLIENT_SECRET?: string;
   OAUTH_REDIRECT_URI?: string;
   EVAL_ENABLED: string;
+  EVAL_VOICE_ENABLED?: string;
   EVAL_SESSION_LIMIT: string;
   EVAL_SESSION_RATE_LIMITER: RateLimit;
 };
@@ -2070,7 +2071,10 @@ export default {
     const identityResponse = await handleIdentityRequest(request, env, url);
     if (identityResponse) return identityResponse;
     if (url.pathname === '/api/eval/status' && request.method === 'GET') {
-      return new Response(null, { status: env.EVAL_ENABLED === 'true' ? 204 : 404, headers: { 'cache-control': 'no-store' } });
+      const enabled = env.EVAL_ENABLED === 'true';
+      const headers = new Headers({ 'cache-control': 'no-store' });
+      if (enabled && env.EVAL_VOICE_ENABLED === 'true') headers.set('x-mirro-eval-voice', 'true');
+      return new Response(null, { status: enabled ? 204 : 404, headers });
     }
     if (url.pathname === '/api/eval/session' && request.method === 'POST') {
       if (env.EVAL_ENABLED !== 'true') return new Response('Not found', { status: 404 });
@@ -2246,16 +2250,20 @@ export default {
       }
       if (match[2] === 'voice') {
         if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } });
-        const userId = forwarded.headers.get('x-mirro-user-id');
-        if (!userId) return new Response('Voice transcription requires a signed-in editor.', { status: 403 });
-        const headers = new Headers({ 'x-mirro-user-id': userId });
-        const expected = forwarded.headers.get('x-mirro-identity');
-        if (expected !== null) headers.set('x-mirro-identity', expected);
+        const evaluation = forwarded.headers.has('authorization');
+        if (evaluation && env.EVAL_VOICE_ENABLED !== 'true') {
+          return new Response('Voice transcription is disabled for evaluation access.', { status: 403 });
+        }
+        const headers = new Headers();
+        for (const name of ['authorization', 'x-mirro-user-id', 'x-mirro-identity']) {
+          const value = forwarded.headers.get(name);
+          if (value !== null) headers.set(name, value);
+        }
         const access = await env.BOARDS.get(id).fetch('https://board.internal/auth', { headers });
         if (!access.ok) return access;
-        const { role } = await access.json<{ role: Role }>();
+        const { role, user_id } = await access.json<{ role: Role; user_id: string }>();
         if (role !== 'owner' && role !== 'editor') return new Response('Voice transcription requires editing access.', { status: 403 });
-        return transcribeVoice(request, env, userId);
+        return transcribeVoice(request, env, evaluation ? 'evaluation-voice' : user_id);
       }
       const response = await env.BOARDS.get(id).fetch(forwarded);
       if (response.status === 101) return response;

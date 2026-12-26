@@ -94,23 +94,34 @@ it('transcribes bounded signed-in editor audio without writing to the board', as
   let allowed = true;
   let quota = false;
   const calls: Array<{ model: string; audio: unknown }> = [];
+  const rateKeys: string[] = [];
   const bindings = {
     ...env,
-    VOICE_RATE_LIMITER: { limit: async () => ({ success: allowed }) },
+    EVAL_VOICE_ENABLED: 'false',
+    VOICE_RATE_LIMITER: { limit: async ({ key }: { key: string }) => {
+      rateKeys.push(key);
+      return { success: allowed };
+    } },
     AI: { run: async (model: string, inputs: Record<string, unknown>) => {
       calls.push({ model, audio: inputs.audio });
       if (quota) throw new Error('3036: Daily allowance exhausted');
       return { text: ' Architecture note ' };
     } },
   };
-  const voice = (headers: Record<string, string>, body = recording, boardId = current.id) => worker.fetch(
+  const voice = (headers: Record<string, string>, body = recording, boardId = current.id, evalVoice = 'false') => worker.fetch(
     new Request(`http://mirro.test/api/boards/${boardId}/voice`, {
       method: 'POST', headers: { origin: 'http://mirro.test', 'content-type': 'audio/wav', ...headers }, body,
-    }), bindings,
+    }), { ...bindings, EVAL_VOICE_ENABLED: evalVoice },
   );
   const evaluation = await (await exports.default.fetch('http://mirro.test/api/eval/session', { method: 'POST' }))
-    .json<{ board_id: string; owner_token: string }>();
+    .json<{ board_id: string; owner_token: string; editor_token: string; commenter_token: string; viewer_token: string }>();
   expect((await voice({ authorization: `Bearer ${evaluation.owner_token}` }, recording, evaluation.board_id)).status).toBe(403);
+  for (const token of [evaluation.commenter_token, evaluation.viewer_token]) {
+    expect((await voice({ cookie: `mirro_eval=${token}` }, recording, evaluation.board_id, 'true')).status).toBe(403);
+  }
+  expect((await voice({ cookie: `mirro_eval=${evaluation.owner_token}`, origin: 'http://other.test' },
+    recording, evaluation.board_id, 'true')).status).toBe(403);
+  expect((await voice({ authorization: `Bearer ${evaluation.editor_token}` }, recording, current.id, 'true')).status).toBe(401);
   expect((await voice({ cookie: viewer.cookie })).status).toBe(403);
   expect((await voice({ cookie: owner.cookie, origin: 'http://other.test' })).status).toBe(403);
   expect((await voice({ cookie: owner.cookie }, new ArrayBuffer(maxVoiceBytes + 1))).status).toBe(413);
@@ -135,11 +146,21 @@ it('transcribes bounded signed-in editor audio without writing to the board', as
   });
   expect(await objects.json()).toEqual({ objects: [] });
   expect(calls).toHaveLength(2);
+  quota = false;
+  for (const token of [evaluation.owner_token, evaluation.editor_token]) {
+    const result = await voice({ cookie: `mirro_eval=${token}` }, recording, evaluation.board_id, 'true');
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ text: 'Architecture note' });
+  }
+  expect(rateKeys.slice(-2)).toEqual(['evaluation-voice', 'evaluation-voice']);
 });
 
 it('advertises evaluation access only when the server enables it', async () => {
   const status = () => new Request('http://mirro.test/api/eval/status');
-  expect((await worker.fetch(status(), env)).status).toBe(204);
+  const enabled = await worker.fetch(status(), { ...env, EVAL_VOICE_ENABLED: 'true' });
+  expect(enabled.status).toBe(204);
+  expect(enabled.headers.get('x-mirro-eval-voice')).toBe('true');
+  expect((await worker.fetch(status(), { ...env, EVAL_VOICE_ENABLED: 'false' })).headers.has('x-mirro-eval-voice')).toBe(false);
   expect((await worker.fetch(status(), { ...env, EVAL_ENABLED: 'false' })).status).toBe(404);
 });
 

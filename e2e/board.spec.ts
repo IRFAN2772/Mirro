@@ -1374,7 +1374,8 @@ test('an evaluator queues a comment offline and retries a lost acknowledgement w
   await expect(page.getByLabel('Object comments')).toBeVisible();
   await expect(page.getByRole('heading', { name: /Board objects|Version history|Unread notifications|Add using a form/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'AI facilitator' }).click();
-  await expect(page.getByText(/Voice recording is disabled for evaluation access/)).toBeVisible();
+  await expect(page.getByText('Voice recording requires an owner or editor token.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Start recording' })).toHaveCount(0);
   await page.getByRole('button', { name: 'Comments' }).click();
   await expect(page.getByText('Offline ready', { exact: true })).toBeVisible();
   const bounds = await page.locator('canvas').first().boundingBox();

@@ -419,6 +419,7 @@ export function App() {
   const [board, setBoard] = useState('');
   const [token, setToken] = useState('');
   const [evaluationAvailable, setEvaluationAvailable] = useState(false);
+  const [evaluationVoiceAvailable, setEvaluationVoiceAvailable] = useState(false);
   const [session, setSession] = useState<Session | null>(null);
   const [objects, setObjects] = useState<BoardObject[]>([]);
   const [pendingGeometry, setPendingGeometry] = useState<ObjectChange | null>(null);
@@ -484,7 +485,10 @@ export function App() {
   useEffect(() => {
     const controller = new AbortController();
     void fetch('/api/eval/status', { signal: controller.signal }).then((response) => {
-      if (response.status === 204) setEvaluationAvailable(true);
+      if (response.status === 204) {
+        setEvaluationAvailable(true);
+        setEvaluationVoiceAvailable(response.headers.get('x-mirro-eval-voice') === 'true');
+      }
       else if (response.status !== 404) throw new Error(`HTTP ${response.status}`);
     }).catch((cause) => {
       if (!controller.signal.aborted) console.error('Unable to check evaluation access', cause);
@@ -2007,7 +2011,10 @@ export function App() {
               </section>
             )}
             <div className="ai-drawer" hidden={drawer !== 'ai'}>
-              {evaluation && <p className="muted">Voice recording is disabled for evaluation access. Sign in with GitHub as a board owner or editor to use voice-to-sticky.</p>}
+              {evaluation && (!evaluationVoiceAvailable || !canEditObjects) && <p className="muted">
+                {evaluationVoiceAvailable ? 'Voice recording requires an owner or editor token.'
+                  : 'Voice recording is disabled for evaluation access. Sign in with GitHub as a board owner or editor to use voice-to-sticky.'}
+              </p>}
               <AiPanel
               key={`${session.board}:${session.userId}`}
               board={session.board}
@@ -2025,7 +2032,7 @@ export function App() {
                   fitObjects(items);
                 } else setError('No diagram objects are available yet. Wait for sync and try again.');
               }}
-              voice={canEditObjects && !evaluation
+              voice={canEditObjects && (!evaluation || evaluationVoiceAvailable)
                 ? { active: drawer === 'ai', connected: status === 'Connected', onAdd: saveVoiceSticky }
                 : undefined}
             />

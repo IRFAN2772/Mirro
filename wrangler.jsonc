@@ -5,6 +5,7 @@
   "compatibility_date": "2026-12-01",
   "vars": {
     "EVAL_ENABLED": "true",
+    "EVAL_VOICE_ENABLED": "true",
     "EVAL_SESSION_LIMIT": "50",
     "AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
   },
@@ -45,6 +46,7 @@
     "evaluation": {
       "vars": {
         "EVAL_ENABLED": "true",
+        "EVAL_VOICE_ENABLED": "true",
         "EVAL_SESSION_LIMIT": "50",
         "AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
       },
